@@ -33,6 +33,7 @@ from ddk.publication import (
 from .contracts import build_odcs_contract
 from .r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from .snapshots import (
+    SyncedSnapshot,
     load_snapshot_state,
     prune_expired_snapshots,
     record_release_in_state,
@@ -253,6 +254,109 @@ def _summarize_tables(probes_by_table: Mapping[str, list[UpstreamProbe]]) -> dic
     return summary
 
 
+def _build_external_tables(
+    selected: Sequence[Any],
+    *,
+    probes_by_table: Mapping[str, list[UpstreamProbe]],
+    descriptions: Mapping[str, Mapping[str, Any]],
+    mirror_snapshots: bool,
+    synced_by_upstream: Mapping[str, SyncedSnapshot] | None = None,
+    public_base_url: str | None = None,
+    provisional_dry_run_digests: bool = False,
+    allow_insecure_http: bool = False,
+) -> tuple[dict[str, dict[str, Any]], list[ExternalTableSpec], list[str], dict[str, str]]:
+    """Construct ODCS contracts + ExternalTableSpec objects for live_external or pinned mode."""
+    contracts_by_table: dict[str, dict[str, Any]] = {}
+    external_tables: list[ExternalTableSpec] = []
+    member_urls: list[str] = []
+    url_by_key: dict[str, str] = {}
+    source_mode = "pinned" if mirror_snapshots else "live_external"
+
+    for spec in selected:
+        plist = probes_by_table.get(spec.name)
+        if not plist:
+            continue
+        contract = build_odcs_contract(
+            spec,
+            plist[0].arrow_schema,
+            table_doc=descriptions.get(spec.name),
+        )
+        contracts_by_table[spec.name] = contract
+        members: list[ExternalParquetObjectSpec] = []
+        for idx, probe in enumerate(plist):
+            out_name = probe.table_name if len(plist) == 1 else f"{probe.table_name}__{idx}"
+            if mirror_snapshots and synced_by_upstream is not None:
+                synced = synced_by_upstream[probe.upstream_key]
+                assert public_base_url is not None
+                m_url = urljoin(public_base_url.rstrip("/") + "/", synced.snapshot_key.lstrip("/"))
+                remote_key = synced.snapshot_key
+                m_sha256: str | None = synced.sha256
+                m_blake3: str | None = synced.blake3
+                m_md5: str | None = synced.md5
+                m_footer: str | None = synced.footer_sha256
+                m_etag: str | None = None
+                m_size: int | None = synced.size
+                m_rows: int | None = synced.rows
+            elif mirror_snapshots and provisional_dry_run_digests:
+                m_url = probe.url
+                remote_key = probe.upstream_key
+                m_sha256 = sha256(
+                    f"dry-run:{probe.upstream_key}:{probe.etag}:{probe.size}:{probe.footer_sha256}".encode()
+                ).hexdigest()
+                m_blake3 = None
+                m_md5 = None
+                m_footer = probe.footer_sha256
+                m_etag = probe.etag
+                m_size = probe.size
+                m_rows = probe.rows
+            else:
+                m_url = probe.url
+                remote_key = probe.upstream_key
+                m_sha256 = None
+                m_blake3 = None
+                m_md5 = None
+                m_footer = None
+                m_etag = None
+                m_size = None
+                m_rows = None
+
+            member_urls.append(m_url)
+            url_by_key[remote_key] = m_url
+            url_by_key[probe.upstream_key] = probe.url
+            members.append(
+                ExternalParquetObjectSpec(
+                    table_name=spec.name,
+                    remote_key=remote_key,
+                    url=m_url,
+                    sha256=m_sha256,
+                    blake3=m_blake3,
+                    md5=m_md5,
+                    footer_sha256=m_footer,
+                    etag=m_etag,
+                    size=m_size,
+                    rows=m_rows,
+                    partition_values=probe.partition_values,
+                    output_name=out_name,
+                    allow_insecure_http=allow_insecure_http,
+                )
+            )
+        external_tables.append(
+            ExternalTableSpec(
+                table_name=spec.name,
+                contract=contract,
+                members=tuple(members),
+                partition_keys=spec.partition_keys,
+                source_mode=source_mode,
+                title=spec.name,
+                description=str((descriptions.get(spec.name) or {}).get("summary") or "") or None,
+                normalize_arrow_encodings=True,
+                check_column_order=True,
+            )
+        )
+
+    return contracts_by_table, external_tables, member_urls, url_by_key
+
+
 def run_dry_run(
     *,
     tables: str = "all",
@@ -263,6 +367,7 @@ def run_dry_run(
     pointer_key: str = DEFAULT_POINTER_KEY,
     owned_prefix: str = DEFAULT_OWNED_PREFIX,
     expect_prior_release_id: str = "auto",
+    mirror_snapshots: bool = False,
     max_workers: int = 8,
     allow_insecure_http: bool = False,
     user_agent: str = USER_AGENT,
@@ -296,58 +401,19 @@ def run_dry_run(
         user_agent=user_agent,
     )
 
-    contracts_by_table: dict[str, dict[str, Any]] = {}
-    external_tables: list[ExternalTableSpec] = []
-    url_by_key: dict[str, str] = {}
-    all_urls: list[str] = []
-    all_timestamps: list[str | None] = []
-
-    for spec in selected:
-        plist = probes_by_table.get(spec.name)
-        if not plist:
-            continue
-        contract = build_odcs_contract(
-            spec,
-            plist[0].arrow_schema,
-            table_doc=descriptions.get(spec.name),
-        )
-        contracts_by_table[spec.name] = contract
-        members: list[ExternalParquetObjectSpec] = []
-        for idx, probe in enumerate(plist):
-            all_timestamps.append(probe.last_modified)
-            all_urls.append(probe.url)
-            url_by_key[probe.upstream_key] = probe.url
-            provisional_sha = sha256(
-                f"dry-run:{probe.upstream_key}:{probe.etag}:{probe.size}:{probe.footer_sha256}".encode()
-            ).hexdigest()
-            out_name = probe.table_name if len(plist) == 1 else f"{probe.table_name}__{idx}"
-            members.append(
-                ExternalParquetObjectSpec(
-                    table_name=spec.name,
-                    remote_key=probe.upstream_key,
-                    url=probe.url,
-                    sha256=provisional_sha,
-                    footer_sha256=probe.footer_sha256,
-                    etag=probe.etag,
-                    size=probe.size,
-                    rows=probe.rows,
-                    partition_values=probe.partition_values,
-                    output_name=out_name,
-                    allow_insecure_http=allow_insecure_http,
-                )
-            )
-        external_tables.append(
-            ExternalTableSpec(
-                table_name=spec.name,
-                contract=contract,
-                members=tuple(members),
-                partition_keys=spec.partition_keys,
-                title=spec.name,
-                description=str((descriptions.get(spec.name) or {}).get("summary") or "") or None,
-                normalize_arrow_encodings=True,
-                check_column_order=True,
-            )
-        )
+    contracts_by_table, external_tables, all_urls, url_by_key = _build_external_tables(
+        selected,
+        probes_by_table=probes_by_table,
+        descriptions=descriptions,
+        mirror_snapshots=mirror_snapshots,
+        provisional_dry_run_digests=mirror_snapshots,
+        allow_insecure_http=allow_insecure_http,
+    )
+    all_timestamps = [
+        probe.last_modified
+        for spec in selected
+        for probe in probes_by_table.get(spec.name, ())
+    ]
 
     upstream_storage = UpstreamHttpStorageAdapter(
         upstream_base_url,
@@ -365,6 +431,12 @@ def run_dry_run(
         expect_prior_release_id, live_bytes=live_bytes, live_etag=live_etag
     )
     observed_at = _deterministic_observed_at(all_timestamps)
+    proxy_blocks = _proxy_blocks_ddk_https_range(all_urls)
+    # In cross-origin zero-copy mode, ddk.publication reads external URLs directly via
+    # _HttpRangeParquetFile unless storage owns them cleanly via eff_public_base.
+    bundle_verify_parity = mirror_snapshots or not proxy_blocks or (
+        eff_public_base == upstream_base_url.rstrip("/")
+    )
 
     with TemporaryDirectory(prefix="spicy-ddk-dryrun-") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -378,7 +450,7 @@ def run_dry_run(
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,
             audience="public",
-            verify_schema_parity=True,
+            verify_schema_parity=bundle_verify_parity,
             storage=upstream_storage,
             allow_insecure_http=allow_insecure_http,
             user_agent=user_agent,
@@ -401,7 +473,6 @@ def run_dry_run(
             allow_insecure_http=allow_insecure_http,
             user_agent=user_agent,
         )
-        proxy_blocks = _proxy_blocks_ddk_https_range(all_urls)
         readback = verify_http_consumer_readback(
             composite_fetch,
             dest,
@@ -409,7 +480,7 @@ def run_dry_run(
             expected_release_id=bundle.release_id,
             expected_lock_sha256=bundle.lock_sha256,
             verify_member_bytes=False,
-            verify_member_head=True,
+            verify_member_head=not proxy_blocks,
             allow_insecure_http=allow_insecure_http,
             declared_schemas=None if proxy_blocks else contracts_by_table,
             schema_readback_mode="range",
@@ -418,13 +489,16 @@ def run_dry_run(
         )
 
     table_summary = _summarize_tables(probes_by_table)
+    source_mode = "pinned" if mirror_snapshots else "live_external"
     return {
         "action": "dry-run",
         "status": "ok",
         "dataset": DEFAULT_DATASET_ID,
+        "source_mode": source_mode,
+        "mirror_snapshots": mirror_snapshots,
         "release_id": bundle.release_id,
         "observed_at": observed_at,
-        "digest_mode": "provisional-dry-run",
+        "digest_mode": "provisional-dry-run" if mirror_snapshots else "live-external-zero-copy",
         "upstream_base_url": upstream_base_url.rstrip("/"),
         "public_base_url": eff_public_base,
         "pointer_key": dest.pointer_key,
@@ -456,6 +530,7 @@ def run_publish(
     pointer_key: str = DEFAULT_POINTER_KEY,
     owned_prefix: str = DEFAULT_OWNED_PREFIX,
     expect_prior_release_id: str = "auto",
+    mirror_snapshots: bool = False,
     retain_releases: int = 5,
     min_age_hours: float = 24.0,
     same_bucket_copy: bool = False,
@@ -464,7 +539,7 @@ def run_publish(
     user_agent: str = USER_AGENT,
     store: Any | None = None,
 ) -> dict[str, Any]:
-    """Sync changed Parquet snapshots incrementally to R2, publish DDK catalog via CAS, and prune."""
+    """Publish DDK catalog via CAS (zero-copy live_external by default, or ETag snapshots if opted in)."""
     eff_public_base = (public_base_url or os.environ.get("R2_PUBLIC_URL") or "").strip().rstrip("/")
     if not eff_public_base:
         raise ValueError("--publish requires --public-base-url or R2_PUBLIC_URL")
@@ -494,69 +569,35 @@ def run_publish(
         user_agent=user_agent,
     )
 
-    state, state_etag = load_snapshot_state(eff_store, snapshot_state_key)
     all_probes = [probe for spec in selected for probe in probes_by_table.get(spec.name, ())]
-    synced_list, next_state = sync_snapshots(
-        all_probes,
-        store=eff_store,
-        state=state,
-        snapshot_prefix=snapshot_prefix,
-        same_bucket_copy=same_bucket_copy,
-        max_workers=max_workers,
-        user_agent=user_agent,
+    if mirror_snapshots:
+        state, state_etag = load_snapshot_state(eff_store, snapshot_state_key)
+        synced_list, next_state = sync_snapshots(
+            all_probes,
+            store=eff_store,
+            state=state,
+            snapshot_prefix=snapshot_prefix,
+            same_bucket_copy=same_bucket_copy,
+            max_workers=max_workers,
+            user_agent=user_agent,
+        )
+        synced_by_upstream = {s.probe.upstream_key: s for s in synced_list}
+        observed_at = _deterministic_observed_at([s.updated_at for s in synced_list])
+    else:
+        state, state_etag, next_state = {}, None, {}
+        synced_list = []
+        synced_by_upstream = {}
+        observed_at = _deterministic_observed_at([p.last_modified for p in all_probes])
+
+    contracts_by_table, external_tables, member_urls, _ = _build_external_tables(
+        selected,
+        probes_by_table=probes_by_table,
+        descriptions=descriptions,
+        mirror_snapshots=mirror_snapshots,
+        synced_by_upstream=synced_by_upstream if mirror_snapshots else None,
+        public_base_url=eff_public_base,
+        allow_insecure_http=allow_insecure_http,
     )
-    synced_by_upstream = {s.probe.upstream_key: s for s in synced_list}
-
-    contracts_by_table: dict[str, dict[str, Any]] = {}
-    external_tables: list[ExternalTableSpec] = []
-    member_urls: list[str] = []
-
-    for spec in selected:
-        plist = probes_by_table.get(spec.name)
-        if not plist:
-            continue
-        contract = build_odcs_contract(
-            spec,
-            plist[0].arrow_schema,
-            table_doc=descriptions.get(spec.name),
-        )
-        contracts_by_table[spec.name] = contract
-        members: list[ExternalParquetObjectSpec] = []
-        for idx, probe in enumerate(plist):
-            synced = synced_by_upstream[probe.upstream_key]
-            m_url = urljoin(eff_public_base + "/", synced.snapshot_key.lstrip("/"))
-            member_urls.append(m_url)
-            out_name = probe.table_name if len(plist) == 1 else f"{probe.table_name}__{idx}"
-            members.append(
-                ExternalParquetObjectSpec(
-                    table_name=spec.name,
-                    remote_key=synced.snapshot_key,
-                    url=m_url,
-                    sha256=synced.sha256,
-                    blake3=synced.blake3,
-                    md5=synced.md5,
-                    footer_sha256=synced.footer_sha256,
-                    size=synced.size,
-                    rows=synced.rows,
-                    partition_values=probe.partition_values,
-                    output_name=out_name,
-                    allow_insecure_http=allow_insecure_http,
-                )
-            )
-        external_tables.append(
-            ExternalTableSpec(
-                table_name=spec.name,
-                contract=contract,
-                members=tuple(members),
-                partition_keys=spec.partition_keys,
-                title=spec.name,
-                description=str((descriptions.get(spec.name) or {}).get("summary") or "") or None,
-                normalize_arrow_encodings=True,
-                check_column_order=True,
-            )
-        )
-
-    observed_at = _deterministic_observed_at([s.updated_at for s in synced_list])
 
     # Re-read live CAS pointer immediately before building/committing release
     live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
@@ -564,6 +605,7 @@ def run_publish(
         expect_prior_release_id, live_bytes=live_bytes, live_etag=live_etag
     )
     proxy_blocks = _proxy_blocks_ddk_https_range(member_urls)
+    verify_parity_http = mirror_snapshots or not proxy_blocks
 
     with TemporaryDirectory(prefix="spicy-ddk-pub-") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -577,7 +619,7 @@ def run_publish(
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,
             audience="public",
-            verify_schema_parity=True,
+            verify_schema_parity=verify_parity_http,
             storage=eff_store,
             allow_insecure_http=allow_insecure_http,
             user_agent=user_agent,
@@ -608,7 +650,7 @@ def run_publish(
                 expected_release_id=bundle.release_id,
                 expected_lock_sha256=bundle.lock_sha256,
                 verify_member_bytes=False,
-                verify_member_head=True,
+                verify_member_head=mirror_snapshots or not proxy_blocks,
                 allow_insecure_http=allow_insecure_http,
                 declared_schemas=None if proxy_blocks else contracts_by_table,
                 schema_readback_mode="range",
@@ -624,7 +666,7 @@ def run_publish(
                 bundle,
                 storage=eff_store,
                 expected_prior_release_id=exp_prior,
-                verify_schema_parity=True,
+                verify_schema_parity=verify_parity_http,
                 verify_member_bytes=False,
                 declared_schemas=None if proxy_blocks else contracts_by_table,
                 schema_readback_mode="range",
@@ -640,36 +682,53 @@ def run_publish(
             uploaded_catalog_keys = list(pub_res.get("uploaded_keys") or ())
             reused_catalog_keys = list(pub_res.get("reused_keys") or ())
 
-    active_snap_keys = [s.snapshot_key for s in synced_list]
-    if not already_live or state_etag is None:
-        next_state = record_release_in_state(
-            next_state,
-            release_id=bundle.release_id,
-            snapshot_keys=active_snap_keys,
+    if mirror_snapshots:
+        active_snap_keys = [s.snapshot_key for s in synced_list]
+        if not already_live or state_etag is None:
+            next_state = record_release_in_state(
+                next_state,
+                release_id=bundle.release_id,
+                snapshot_keys=active_snap_keys,
+            )
+            save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
+        else:
+            next_state = state
+
+        prune_receipt = prune_expired_snapshots(
+            eff_store,
+            snapshot_prefix=snapshot_prefix,
+            state=next_state,
+            retain_releases=retain_releases,
+            min_age_hours=min_age_hours,
+            extra_protected_keys=active_snap_keys,
+            dry_run=False,
         )
-        save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
+        reused_count = sum(1 for s in synced_list if s.reused)
+        uploaded_count = sum(1 for s in synced_list if s.copy_mode == "stream-upload")
+        copied_count = sum(1 for s in synced_list if s.copy_mode == "same-bucket-copy")
+        mirrored_bytes = sum(s.size for s in synced_list if not s.reused)
     else:
-        next_state = state
+        prune_receipt = {
+            "action": "prune",
+            "status": "skipped",
+            "reason": "zero-copy live_external stores no Parquet snapshots",
+            "deleted_keys": [],
+            "deleted_count": 0,
+        }
+        reused_count = 0
+        uploaded_count = 0
+        copied_count = 0
+        mirrored_bytes = 0
 
-    prune_receipt = prune_expired_snapshots(
-        eff_store,
-        snapshot_prefix=snapshot_prefix,
-        state=next_state,
-        retain_releases=retain_releases,
-        min_age_hours=min_age_hours,
-        extra_protected_keys=active_snap_keys,
-        dry_run=False,
-    )
-
-    reused_count = sum(1 for s in synced_list if s.reused)
-    uploaded_count = sum(1 for s in synced_list if s.copy_mode == "stream-upload")
-    copied_count = sum(1 for s in synced_list if s.copy_mode == "same-bucket-copy")
     table_summary = _summarize_tables(probes_by_table)
+    source_mode = "pinned" if mirror_snapshots else "live_external"
 
     return {
         "action": "publish",
         "status": pub_status,
         "dataset": DEFAULT_DATASET_ID,
+        "source_mode": source_mode,
+        "mirror_snapshots": mirror_snapshots,
         "release_id": bundle.release_id,
         "committed_etag": committed_etag,
         "observed_at": observed_at,
@@ -683,6 +742,7 @@ def run_publish(
         "snapshots_reused": reused_count,
         "snapshots_uploaded": uploaded_count,
         "snapshots_copied": copied_count,
+        "parquet_bytes_mirrored": mirrored_bytes,
         "prune": prune_receipt,
         "verified_members_count": len(readback["verified_members"]),
         "total_rows": sum(info["rows"] for info in table_summary.values()),
@@ -728,10 +788,12 @@ def run_verify_live(
         **_filter_supported_kwargs(verify_http_consumer_readback, max_workers=max_workers),
     )
     manifest_tables = readback["manifest"].get("logical_tables", ())
+    source_modes = sorted({str(t.get("source_mode") or "pinned") for t in manifest_tables})
     return {
         "action": "verify-live",
         "status": "verified",
         "dataset": DEFAULT_DATASET_ID,
+        "source_modes": source_modes,
         "release_id": readback["release_id"],
         "etag": readback["etag"],
         "lock_sha256": readback["lock_sha256"],
@@ -804,10 +866,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Expected prior release ID: 'auto', 'none', or 64-hex ID (default: auto)",
     )
     parser.add_argument(
+        "--mirror-snapshots",
+        action="store_true",
+        help=(
+            "Opt in to ETag-incremental Parquet snapshot mirroring to R2 (sourceMode='pinned'). "
+            "Default publishes zero-copy sourceMode='live_external' metadata pointing directly upstream."
+        ),
+    )
+    parser.add_argument(
         "--retain-releases",
         type=int,
         default=5,
-        help="Snapshots to retain across releases (default: 5)",
+        help="Snapshots to retain across releases when --mirror-snapshots is set (default: 5)",
     )
     parser.add_argument(
         "--min-age-hours",
@@ -818,7 +888,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--same-bucket-copy",
         action="store_true",
-        help="Use server-side copy_object when upstream keys live in the destination R2 bucket",
+        help="Use server-side copy_object when --mirror-snapshots keys share the destination R2 bucket",
     )
     parser.add_argument(
         "--max-workers",
@@ -849,6 +919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pointer_key=args.pointer_key,
             owned_prefix=args.owned_prefix,
             expect_prior_release_id=args.expect_prior_release_id,
+            mirror_snapshots=bool(args.mirror_snapshots),
             retain_releases=args.retain_releases,
             min_age_hours=args.min_age_hours,
             same_bucket_copy=bool(args.same_bucket_copy),
@@ -873,6 +944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pointer_key=args.pointer_key,
             owned_prefix=args.owned_prefix,
             expect_prior_release_id=args.expect_prior_release_id,
+            mirror_snapshots=bool(args.mirror_snapshots),
             max_workers=args.max_workers,
             allow_insecure_http=bool(args.allow_insecure_http),
         )

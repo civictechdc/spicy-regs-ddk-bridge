@@ -1,14 +1,14 @@
 # spicy-regs-ddk-bridge
 
-Standalone, zero-impact sidecar repository that bridges public [`civictechdc/spicy-regs`](https://github.com/civictechdc/spicy-regs) Parquet releases at `https://data.spicy-regs.dev` into an immutable [Data Design Kit (`data-design-kit`)](https://github.com/mikewolfd/data-design-kit) catalog, ODCS `v3.2.0` data contracts, Apache Iceberg v2 snapshots, and a CAS-guarded `current.json` pointer in your own Cloudflare R2 bucket.
+Standalone, zero-impact sidecar repository that bridges public [`civictechdc/spicy-regs`](https://github.com/civictechdc/spicy-regs) Parquet releases at `https://data.spicy-regs.dev` into a [Data Design Kit (`data-design-kit`)](https://github.com/mikewolfd/data-design-kit) catalog, ODCS `v3.2.0` data contracts, Apache Iceberg v2 metadata, and a CAS-guarded `current.json` pointer in your own Cloudflare R2 bucket.
 
-## Sidecar Architecture & Zero-Impact Guarantee
+## Sidecar Architecture & Zero-Copy Default
 
+- **Zero-copy `live_external` by default (`--dry-run`, `--publish`):** Publishes small DDK + Iceberg JSON metadata files (`catalog.ddk.json`, `catalog.lock.json`, `catalog.report.json`, `release.manifest.json`, `current.json`) in your R2 bucket with `sourceMode: "live_external"` pointing directly at `https://data.spicy-regs.dev/...`. Downloads and mirrors **0 Parquet bytes**; upstream nightly updates appear automatically on read without re-copying `4.8 GiB` of Parquet files, while DDK's per-read HTTP `HEAD` + matching `ETag` session pins protect readers from torn reads.
 - **Strictly read-only upstream:** Reads only public `HEAD`, bounded HTTP `Range` (<= 16 MiB footer budget), and `descriptions.yaml` from `civictechdc/spicy-regs`. Never opens PRs, touches upstream buckets, or requires upstream credentials.
 - **No `comments.parquet` monolith scan:** Discovers active agencies from `comments_index.parquet` (`agency_code` column only) and probes `comments/agency/agency_code={AGENCY}/part-0.parquet` concurrently with graceful per-agency 404 warnings.
 - **Physical Hive schema parity:** `comments` Parquet files physically contain 15 columns (omitting the Hive partition key `agency_code`). ODCS `v3.2.0` contracts mirror the 15 physical Parquet columns so `ddk.publication.verify_parquet_schema_parity` passes while preserving `agency_code` partition metadata (`partition_keys=("agency_code",)`).
-- **ETag-incremental snapshots (`--publish`):** Tracks `{upstream_key: {etag, size, sha256, blake3, md5, footer_sha256, rows, snapshot_key, updated_at}}` in `ddk-catalogs/civictechdc-spicy-regs/snapshot-state.json`. Unchanged `(upstream_key, etag, size)` objects reuse existing content-addressed `snapshots/.../<sha256>.parquet` keys with **zero payload download**. Changed objects stream in O(1) RAM (or server-side `copy_object` with `--same-bucket-copy`).
-- **Retention pruning:** `prune_expired_snapshots` preserves snapshots referenced by the latest `--retain-releases` (default `5`) releases plus any object newer than `--min-age-hours` (default `24`), then deletes unreferenced older objects under `snapshots/`.
+- **Opt-in pinned snapshots (`--mirror-snapshots`):** For immutable point-in-time archival copies in your own R2 bucket, pass `--mirror-snapshots` (`sourceMode: "pinned"`). Tracks `{upstream_key: {etag, size, sha256, blake3, md5, footer_sha256, rows, snapshot_key, updated_at}}` in `snapshot-state.json`, reuses unchanged objects with zero payload transfer, and runs bounded `--retain-releases` cleanup.
 
 ## Local Dry-Run Quickstart (Zero Credentials)
 

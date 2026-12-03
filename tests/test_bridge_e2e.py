@@ -17,6 +17,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
+from ddk.catalog_access import serve_catalog_read
 
 from spicy_regs_ddk_bridge.cli import run_dry_run, run_publish, run_verify_live
 from spicy_regs_ddk_bridge.r2_store import R2ObjectStore
@@ -309,14 +310,32 @@ def _seed_sample_corpus(srv: _MockR2AndUpstreamServer, tmp_path: Path) -> Path:
     return desc_path
 
 
-def test_bridge_e2e_dry_run_publish_idempotent_update_and_verify_live(tmp_path: Path) -> None:
+def _mount_published_catalog(
+    srv: _MockR2AndUpstreamServer, mount_dir: Path
+) -> tuple[Path, str]:
+    mount_dir.mkdir(parents=True, exist_ok=True)
+    ptr_raw = srv.r2_objects[(srv.bucket, "ddk-catalogs/civictechdc-spicy-regs/current.json")]["data"]
+    ptr = json.loads(ptr_raw)
+    man_key = ptr["release_manifest"]["remote_key"]
+    manifest = json.loads(srv.r2_objects[(srv.bucket, man_key)]["data"])
+    for art in manifest["catalog_artifacts"]:
+        if art["name"].startswith("iceberg/"):
+            continue
+        out = mount_dir / art["name"]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(srv.r2_objects[(srv.bucket, art["remote_key"])]["data"])
+    lock_art = next(a for a in manifest["catalog_artifacts"] if a["name"] == "catalog.lock.json")
+    return mount_dir, str(lock_art["sha256"])
+
+
+def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
     tables_arg = "dockets,documents,agency_stats,comments_index,comments,cfr_sections"
     with _MockR2AndUpstreamServer() as srv:
         desc_path = _seed_sample_corpus(srv, tmp_path)
         store = srv.make_store()
 
-        # 1. Credential-free --dry-run (via CLI subprocess too!)
-        cli_out = tmp_path / "dryrun_cli.json"
+        # 1. Credential-free default --dry-run (live_external zero-copy)
+        cli_out = tmp_path / "dryrun_live_cli.json"
         proc = subprocess.run(
             [
                 sys.executable, "-m", "spicy_regs_ddk_bridge.cli",
@@ -335,6 +354,139 @@ def test_bridge_e2e_dry_run_publish_idempotent_update_and_verify_live(tmp_path: 
         dry_doc = json.loads(cli_out.read_text(encoding="utf-8"))
         assert dry_doc["action"] == "dry-run"
         assert dry_doc["status"] == "ok"
+        assert dry_doc["source_mode"] == "live_external"
+        assert dry_doc["mirror_snapshots"] is False
+        assert dry_doc["digest_mode"] == "live-external-zero-copy"
+        assert dry_doc["tables"]["comments"]["partitions"] == 2
+        assert dry_doc["tables"]["comments"]["rows"] == 3
+        assert any("cfr_sections" in w for w in dry_doc["warnings"])
+        assert any("GHOST" in w for w in dry_doc["warnings"])
+        assert srv.r2_objects == {}
+        assert [p for p in srv.upstream_full_gets if p.endswith(".parquet")] == []
+
+        # 2. Default --publish writes ONLY DDK + Iceberg JSON (0 Parquet files, 0 full GETs)
+        srv.upstream_full_gets.clear()
+        pub1 = run_publish(
+            tables=tables_arg,
+            upstream_base_url=srv.upstream_base_url,
+            public_base_url=srv.r2_public_url,
+            descriptions_path=desc_path,
+            allow_insecure_http=True,
+            store=store,
+        )
+        assert pub1["status"] == "committed"
+        assert pub1["source_mode"] == "live_external"
+        assert pub1["mirror_snapshots"] is False
+        assert pub1["snapshots_total"] == 0
+        assert pub1["snapshots_uploaded"] == 0
+        assert pub1["parquet_bytes_mirrored"] == 0
+        assert [p for p in srv.upstream_full_gets if p.endswith(".parquet")] == []
+        assert not any(k.endswith(".parquet") for _, k in srv.r2_objects)
+        assert ("e2e-bkt", "ddk-catalogs/civictechdc-spicy-regs/snapshot-state.json") not in srv.r2_objects
+        assert ("e2e-bkt", "ddk-catalogs/civictechdc-spicy-regs/current.json") in srv.r2_objects
+
+        # 3. Unchanged second --publish returns already_published with identical release_id
+        pub2 = run_publish(
+            tables=tables_arg,
+            upstream_base_url=srv.upstream_base_url,
+            public_base_url=srv.r2_public_url,
+            descriptions_path=desc_path,
+            allow_insecure_http=True,
+            store=store,
+        )
+        assert pub2["status"] == "already_published"
+        assert pub2["release_id"] == pub1["release_id"]
+
+        # 4. --verify-live succeeds anonymously against live_external catalog & upstream members
+        live_ver = run_verify_live(
+            public_base_url=srv.r2_public_url,
+            allow_insecure_http=True,
+        )
+        assert live_ver["status"] == "verified"
+        assert live_ver["source_modes"] == ["live_external"]
+        assert live_ver["verified_members_count"] == 6
+
+        # 5. Mutate upstream dockets + FDA comments IN PLACE WITHOUT republishing catalog!
+        srv.upstream_files["dockets.parquet"] = (
+            _pq_bytes(
+                pa.table({"docket_id": ["EPA-1", "FDA-1", "DOE-1"], "agency_code": ["EPA", "FDA", "DOE"]})
+            ),
+            '"dockets-etag-2"',
+        )
+        comment_cols = [
+            "comment_id", "docket_id", "first_name", "last_name", "organization",
+            "category", "title", "comment", "document_type", "posted_date",
+            "modify_date", "receive_date", "attachments_json", "text_content", "text_extraction_status",
+        ]
+        srv.upstream_files["comments/agency/agency_code=FDA/part-0.parquet"] = (
+            _pq_bytes(
+                pa.table(
+                    {col: pa.array([f"f1-{col}", f"f2-{col}"], type=pa.string()) for col in comment_cols}
+                )
+            ),
+            '"fda-etag-2"',
+        )
+
+        # --verify-live and serve_catalog_read automatically reflect updated upstream rows!
+        live_ver2 = run_verify_live(
+            public_base_url=srv.r2_public_url,
+            allow_insecure_http=True,
+        )
+        assert live_ver2["status"] == "verified"
+        assert live_ver2["release_id"] == pub1["release_id"]
+
+        cat_dir, lock_sha = _mount_published_catalog(srv, tmp_path / "mounted_cat")
+        read_dockets = serve_catalog_read(
+            cat_dir,
+            expected_lock_sha256=lock_sha,
+            dataset="dockets",
+            allow_insecure_http=True,
+        )
+        assert [r["docket_id"] for r in read_dockets["rows"]] == ["EPA-1", "FDA-1", "DOE-1"]
+
+        read_comments = serve_catalog_read(
+            cat_dir,
+            expected_lock_sha256=lock_sha,
+            dataset="comments",
+            allow_insecure_http=True,
+        )
+        assert [r["comment_id"] for r in read_comments["rows"]] == [
+            "e1-comment_id",
+            "e2-comment_id",
+            "f1-comment_id",
+            "f2-comment_id",
+        ]
+
+
+def test_bridge_e2e_opt_in_mirror_snapshots_pinned(tmp_path: Path) -> None:
+    tables_arg = "dockets,documents,agency_stats,comments_index,comments,cfr_sections"
+    with _MockR2AndUpstreamServer() as srv:
+        desc_path = _seed_sample_corpus(srv, tmp_path)
+        store = srv.make_store()
+
+        # 1. Credential-free --dry-run with --mirror-snapshots
+        cli_out = tmp_path / "dryrun_pinned_cli.json"
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "spicy_regs_ddk_bridge.cli",
+                "--dry-run",
+                "--mirror-snapshots",
+                "--tables", tables_arg,
+                "--upstream-base-url", srv.upstream_base_url,
+                "--descriptions-path", str(desc_path),
+                "--allow-insecure-http",
+                "--output", str(cli_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
+        dry_doc = json.loads(cli_out.read_text(encoding="utf-8"))
+        assert dry_doc["action"] == "dry-run"
+        assert dry_doc["status"] == "ok"
+        assert dry_doc["source_mode"] == "pinned"
+        assert dry_doc["mirror_snapshots"] is True
         assert dry_doc["tables"]["comments"]["partitions"] == 2
         assert dry_doc["tables"]["comments"]["rows"] == 3
         assert any("cfr_sections" in w for w in dry_doc["warnings"])
@@ -347,22 +499,26 @@ def test_bridge_e2e_dry_run_publish_idempotent_update_and_verify_live(tmp_path: 
             tables=tables_arg,
             upstream_base_url=srv.upstream_base_url,
             descriptions_path=desc_path,
+            mirror_snapshots=True,
             allow_insecure_http=True,
         )
         assert dry_prog["release_id"] == dry_doc["release_id"]
 
-        # 3. Initial --publish to R2
+        # 3. Initial --publish --mirror-snapshots to R2
         srv.upstream_full_gets.clear()
         pub1 = run_publish(
             tables=tables_arg,
             upstream_base_url=srv.upstream_base_url,
             public_base_url=srv.r2_public_url,
             descriptions_path=desc_path,
+            mirror_snapshots=True,
             allow_insecure_http=True,
             store=store,
         )
         assert pub1["action"] == "publish"
         assert pub1["status"] == "committed"
+        assert pub1["source_mode"] == "pinned"
+        assert pub1["mirror_snapshots"] is True
         assert pub1["snapshots_total"] == 6  # 4 flat + 2 comment partitions
         assert pub1["snapshots_uploaded"] == 6
         assert pub1["snapshots_reused"] == 0
@@ -378,6 +534,7 @@ def test_bridge_e2e_dry_run_publish_idempotent_update_and_verify_live(tmp_path: 
             upstream_base_url=srv.upstream_base_url,
             public_base_url=srv.r2_public_url,
             descriptions_path=desc_path,
+            mirror_snapshots=True,
             allow_insecure_http=True,
             store=store,
         )
@@ -401,6 +558,7 @@ def test_bridge_e2e_dry_run_publish_idempotent_update_and_verify_live(tmp_path: 
             upstream_base_url=srv.upstream_base_url,
             public_base_url=srv.r2_public_url,
             descriptions_path=desc_path,
+            mirror_snapshots=True,
             allow_insecure_http=True,
             store=store,
         )
@@ -418,6 +576,7 @@ def test_bridge_e2e_dry_run_publish_idempotent_update_and_verify_live(tmp_path: 
             allow_insecure_http=True,
         )
         assert live_ver["status"] == "verified"
+        assert live_ver["source_modes"] == ["pinned"]
         assert live_ver["release_id"] == pub3["release_id"]
         assert live_ver["tables_count"] == 5
         assert live_ver["verified_members_count"] == 6

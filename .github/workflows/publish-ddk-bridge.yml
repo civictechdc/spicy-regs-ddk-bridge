@@ -20,10 +20,15 @@ on:
         default: "all"
         type: string
       retain_releases:
-        description: "Number of recent releases whose snapshots are retained"
+        description: "Number of recent releases whose snapshots are retained (when mirror_snapshots is true)"
         required: true
         default: "5"
         type: string
+      mirror_snapshots:
+        description: "Opt in to ETag-incremental Parquet snapshot mirroring to R2 (default: false zero-copy live_external)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: spicy-regs-ddk-bridge-${{ github.event.inputs.mode || 'publish' }}
@@ -56,6 +61,7 @@ jobs:
           MODE: ${{ inputs.mode || 'publish' }}
           TABLES: ${{ inputs.tables || 'all' }}
           RETAIN_RELEASES: ${{ inputs.retain_releases || '5' }}
+          MIRROR_SNAPSHOTS: ${{ inputs.mirror_snapshots == true && 'true' || 'false' }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -64,6 +70,9 @@ jobs:
         run: |
           mkdir -p output
           args=(--tables "$TABLES" --retain-releases "$RETAIN_RELEASES" --output output/receipt.json)
+          if [ "$MIRROR_SNAPSHOTS" = "true" ]; then
+            args+=(--mirror-snapshots)
+          fi
           if [ "$MODE" = "publish" ]; then
             args=(--publish "${args[@]}")
           elif [ "$MODE" = "verify-live" ]; then
@@ -83,16 +92,22 @@ jobs:
           doc = json.loads(Path("output/receipt.json").read_text(encoding="utf-8"))
           print(f"## spicy-regs-ddk-bridge (`{doc.get('action')}`): `{doc.get('status')}`")
           print()
+          if "source_mode" in doc:
+              print(f"- **Source Mode:** `{doc['source_mode']}` (mirror_snapshots={doc.get('mirror_snapshots', False)})")
+          elif "source_modes" in doc:
+              print(f"- **Source Modes:** `{', '.join(doc['source_modes'])}`")
           print(f"- **Release ID:** `{doc.get('release_id', 'n/a')}`")
           print(f"- **Pointer Key:** `{doc.get('pointer_key', 'n/a')}`")
           print(f"- **Public Base URL:** {doc.get('public_base_url', 'n/a')}")
-          if "snapshots_total" in doc:
+          if doc.get("mirror_snapshots"):
               print(
-                  f"- **Snapshots:** total={doc['snapshots_total']}, "
+                  f"- **Snapshots:** total={doc.get('snapshots_total', 0)}, "
                   f"reused={doc.get('snapshots_reused', 0)}, "
                   f"uploaded={doc.get('snapshots_uploaded', 0)}, "
                   f"copied={doc.get('snapshots_copied', 0)}"
               )
+          elif doc.get("source_mode") == "live_external":
+              print("- **Zero-Copy External Mirroring:** `0` Parquet bytes mirrored")
           if "total_rows" in doc:
               print(f"- **Total Rows:** {doc['total_rows']:,} ({doc.get('total_bytes', 0):,} bytes)")
           warnings = doc.get("warnings") or []
