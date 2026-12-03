@@ -30,7 +30,7 @@ from ddk.publication import (
     verify_http_consumer_readback,
 )
 
-from .contracts import build_odcs_contract
+from .contracts import build_odcs_contract, build_spicyregs_relationships
 from .r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from .snapshots import (
     SyncedSnapshot,
@@ -479,6 +479,7 @@ def run_dry_run(
     with TemporaryDirectory(prefix="spicy-ddk-dryrun-") as tmp_dir:
         tmp_root = Path(tmp_dir)
         product = _build_spicyregs_product(contracts_by_table)
+        relationships = build_spicyregs_relationships(contracts_by_table)
         bundle = build_external_generation_bundle(
             tables=external_tables,
             destination=dest,
@@ -486,6 +487,7 @@ def run_dry_run(
             bundle_dir=tmp_root / "bundle",
             dataset=DEFAULT_DATASET_ID,
             product=product,
+            relationships=relationships,
             expected_pointer=exp_pointer,
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,
@@ -544,6 +546,7 @@ def run_dry_run(
         "pointer_key": dest.pointer_key,
         "lock_sha256": bundle.lock_sha256,
         "catalog_sha256": bundle.catalog_sha256,
+        "relationship_count": len(relationships),
         "schema_parity_count": len(bundle.schema_parity),
         "verified_members_count": len(readback["verified_members"]),
         "dry_run_objects_written": dry_receipt["objects_written"],
@@ -650,6 +653,7 @@ def run_publish(
     with TemporaryDirectory(prefix="spicy-ddk-pub-") as tmp_dir:
         tmp_root = Path(tmp_dir)
         product = _build_spicyregs_product(contracts_by_table)
+        relationships = build_spicyregs_relationships(contracts_by_table)
         bundle = build_external_generation_bundle(
             tables=external_tables,
             destination=dest,
@@ -657,6 +661,7 @@ def run_publish(
             bundle_dir=tmp_root / "bundle",
             dataset=DEFAULT_DATASET_ID,
             product=product,
+            relationships=relationships,
             expected_pointer=exp_pointer,
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,
@@ -778,6 +783,7 @@ def run_publish(
         "pointer_key": dest.pointer_key,
         "lock_sha256": bundle.lock_sha256,
         "catalog_sha256": bundle.catalog_sha256,
+        "relationship_count": len(relationships),
         "uploaded_catalog_keys": uploaded_catalog_keys,
         "reused_catalog_keys": reused_catalog_keys,
         "snapshots_total": len(synced_list),

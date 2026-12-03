@@ -2,12 +2,345 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import pyarrow as pa
 
 from .tables import TableSpec
+
+SPICYREGS_CONCEPTS: dict[str, dict[str, str]] = {
+    "urn:ddk:regulatory:concept:docket-id": {
+        "conceptKind": "identifier",
+        "description": (
+            "Regulations.gov rulemaking or non-rulemaking docket identifier (e.g. EPA-HQ-OAR-2023-0072)."
+        ),
+    },
+    "urn:ddk:regulatory:concept:agency-code": {
+        "conceptKind": "identifier",
+        "description": (
+            "Federal agency short acronym used across Regulations.gov, OIRA, and Unified Agenda tables."
+        ),
+    },
+    "urn:ddk:regulatory:concept:fr-document-number": {
+        "conceptKind": "identifier",
+        "description": (
+            "Federal Register document number assigned to published agency rules "
+            "and notices."
+        ),
+    },
+    "urn:ddk:regulatory:concept:rin": {
+        "conceptKind": "identifier",
+        "description": (
+            "Regulation Identifier Number assigned by the Regulatory Information Service Center."
+        ),
+    },
+    "urn:ddk:regulatory:concept:jurisdiction": {
+        "conceptKind": "identifier",
+        "description": (
+            "State or federal jurisdiction code linking state rulemaking and delegated program approvals."
+        ),
+    },
+    "urn:ddk:fec:concept:committee-id": {
+        "conceptKind": "identifier",
+        "description": "Federal Election Commission committee identifier (e.g. C00000935).",
+    },
+    "urn:ddk:entity:concept:uei": {
+        "conceptKind": "identifier",
+        "description": (
+            "Unique Entity Identifier (SAM.gov / USAspending) for registered federal awardees."
+        ),
+    },
+    "urn:ddk:gpo:concept:package-id": {
+        "conceptKind": "identifier",
+        "description": "GovInfo package identifier (e.g. CFR-2024-title40-vol1).",
+    },
+    "urn:ddk:legislative:concept:bill-id": {
+        "conceptKind": "identifier",
+        "description": "Congressional bill or resolution identifier.",
+    },
+    "urn:ddk:regulatory:concept:organization-name": {
+        "conceptKind": "attribute",
+        "description": (
+            "Subscribing or commenting organization name across public comment and FEC link tables."
+        ),
+    },
+}
+
+TABLE_COLUMN_CONCEPTS: dict[tuple[str, str], str] = {
+    # docket_id
+    ("dockets", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("documents", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("comments", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("comments_index", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("docket_daily_comment_volume", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("feed_summary", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("rulemaking_lifecycles", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    ("fr_docket_links", "docket_id"): "urn:ddk:regulatory:concept:docket-id",
+    # agency_code
+    ("agency_stats", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("dockets", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("documents", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("comments", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("comments_index", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("agency_monthly_volume", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("discovery_signals", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("docket_daily_comment_volume", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("feed_summary", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("rulemaking_lifecycles", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("unified_agenda", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("oira_reviews", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    ("oira_meetings", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
+    # Federal Register document_number
+    ("federal_register", "document_number"): "urn:ddk:regulatory:concept:fr-document-number",
+    ("documents", "fr_doc_num"): "urn:ddk:regulatory:concept:fr-document-number",
+    ("fr_docket_links", "document_number"): "urn:ddk:regulatory:concept:fr-document-number",
+    ("state_program_approvals", "document_number"): "urn:ddk:regulatory:concept:fr-document-number",
+    # RIN
+    ("dockets", "rin"): "urn:ddk:regulatory:concept:rin",
+    ("unified_agenda", "rin"): "urn:ddk:regulatory:concept:rin",
+    ("oira_reviews", "rin"): "urn:ddk:regulatory:concept:rin",
+    ("oira_meetings", "rin"): "urn:ddk:regulatory:concept:rin",
+    # State jurisdiction
+    ("state_actions", "jurisdiction"): "urn:ddk:regulatory:concept:jurisdiction",
+    ("state_stages", "jurisdiction"): "urn:ddk:regulatory:concept:jurisdiction",
+    ("state_comments", "jurisdiction"): "urn:ddk:regulatory:concept:jurisdiction",
+    ("state_program_approvals", "jurisdiction"): "urn:ddk:regulatory:concept:jurisdiction",
+    # FEC committee_id
+    ("fec_committees", "committee_id"): "urn:ddk:fec:concept:committee-id",
+    ("org_committee_links", "committee_id"): "urn:ddk:fec:concept:committee-id",
+    # SAM / USAspending UEI
+    ("sam_entities", "uei"): "urn:ddk:entity:concept:uei",
+    ("usaspending_recipients", "uei"): "urn:ddk:entity:concept:uei",
+    # Standalone cross-stack identifiers
+    ("cfr_sections", "package_id"): "urn:ddk:gpo:concept:package-id",
+    ("congress_bills", "bill_id"): "urn:ddk:legislative:concept:bill-id",
+    # Commenter organization name
+    ("comments", "organization"): "urn:ddk:regulatory:concept:organization-name",
+    ("org_committee_links", "organization"): "urn:ddk:regulatory:concept:organization-name",
+    ("state_comments", "organization"): "urn:ddk:regulatory:concept:organization-name",
+}
+
+
+@dataclass(frozen=True)
+class _RelSpec:
+    slug: str
+    source_table: str
+    source_cols: tuple[str, ...]
+    target_table: str
+    target_cols: tuple[str, ...]
+    cardinality: str
+    meaning: str
+    match: str = "equal"
+    rule_id: str | None = None
+
+
+SPICYREGS_RELATIONSHIP_SPECS: tuple[_RelSpec, ...] = (
+    # Regulations.gov core docket joins (7)
+    _RelSpec(
+        "documents-docket", "documents", ("docket_id",), "dockets", ("docket_id",),
+        "many_to_one", "Each regulatory document belongs to a docket.",
+    ),
+    _RelSpec(
+        "comments-docket", "comments", ("docket_id",), "dockets", ("docket_id",),
+        "many_to_one", "Each public comment is filed under a docket.",
+    ),
+    _RelSpec(
+        "comments-index-docket", "comments_index", ("docket_id",), "dockets", ("docket_id",),
+        "many_to_one", "Comment index rollups reference dockets.",
+    ),
+    _RelSpec(
+        "docket-daily-volume-docket",
+        "docket_daily_comment_volume",
+        ("docket_id",),
+        "dockets",
+        ("docket_id",),
+        "many_to_one",
+        "Daily comment counts roll up per docket.",
+    ),
+    _RelSpec(
+        "feed-summary-docket", "feed_summary", ("docket_id",), "dockets", ("docket_id",),
+        "many_to_one", "Feed summary rows point to source dockets.",
+    ),
+    _RelSpec(
+        "rulemaking-lifecycles-docket", "rulemaking_lifecycles", ("docket_id",), "dockets", ("docket_id",),
+        "many_to_one", "Rulemaking lifecycle events link to dockets.",
+    ),
+    _RelSpec(
+        "fr-docket-links-docket", "fr_docket_links", ("docket_id",), "dockets", ("docket_id",),
+        "many_to_one", "Matched Federal Register-to-docket links reference dockets.",
+    ),
+    # Federal Register document_number joins (3)
+    _RelSpec(
+        "documents-federal-register", "documents", ("fr_doc_num",), "federal_register", ("document_number",),
+        "many_to_one", "Regulations.gov documents cite Federal Register document numbers.",
+    ),
+    _RelSpec(
+        "fr-docket-links-federal-register",
+        "fr_docket_links", ("document_number",), "federal_register", ("document_number",),
+        "many_to_one", "FR-docket links reference Federal Register entries.",
+    ),
+    _RelSpec(
+        "state-program-approvals-federal-register",
+        "state_program_approvals", ("document_number",), "federal_register", ("document_number",),
+        "many_to_one", "Extracted state program approvals originate from Federal Register notices.",
+    ),
+    # Agency rollups (12)
+    *(
+        _RelSpec(
+            f"{tname.replace('_', '-')}-agency",
+            tname,
+            ("agency_code",),
+            "agency_stats",
+            ("agency_code",),
+            "many_to_one",
+            f"{tname} records aggregate under agency_stats by agency_code.",
+        )
+        for tname in (
+            "dockets",
+            "documents",
+            "comments",
+            "comments_index",
+            "agency_monthly_volume",
+            "discovery_signals",
+            "docket_daily_comment_volume",
+            "feed_summary",
+            "rulemaking_lifecycles",
+            "unified_agenda",
+            "oira_reviews",
+            "oira_meetings",
+        )
+    ),
+    # Unified Agenda / OIRA RIN joins (4)
+    _RelSpec(
+        "dockets-unified-agenda", "dockets", ("rin",), "unified_agenda", ("rin",),
+        "many_to_many", "Dockets link to Unified Agenda regulatory entries via RIN.",
+    ),
+    _RelSpec(
+        "oira-reviews-unified-agenda", "oira_reviews", ("rin",), "unified_agenda", ("rin",),
+        "many_to_many", "OIRA reviews link to Unified Agenda entries via RIN.",
+    ),
+    _RelSpec(
+        "oira-meetings-unified-agenda", "oira_meetings", ("rin",), "unified_agenda", ("rin",),
+        "many_to_many", "OIRA meetings link to Unified Agenda entries via RIN.",
+    ),
+    _RelSpec(
+        "oira-meetings-oira-reviews", "oira_meetings", ("rin",), "oira_reviews", ("rin",),
+        "many_to_many", "OIRA stakeholder meetings correlate with OIRA review records via RIN.",
+    ),
+    # State rulemaking hierarchy (2)
+    _RelSpec(
+        "state-stages-action",
+        "state_stages", ("jurisdiction", "action_id"), "state_actions", ("jurisdiction", "action_id"),
+        "many_to_one", "State rulemaking stages belong to a state regulatory action.",
+    ),
+    _RelSpec(
+        "state-comments-stage",
+        "state_comments", ("jurisdiction", "stage_id"), "state_stages", ("jurisdiction", "stage_id"),
+        "many_to_one", "State public comments belong to a state rulemaking stage.",
+    ),
+    # FEC & Commenter organizations (2)
+    _RelSpec(
+        "org-committee-links-fec",
+        "org_committee_links", ("committee_id",), "fec_committees", ("committee_id",),
+        "many_to_one", "Organization-to-FEC committee links resolve committee records.",
+    ),
+    _RelSpec(
+        "org-committee-links-comments-org",
+        "org_committee_links", ("organization",), "comments", ("organization",),
+        "many_to_many", "Matched commenter organization names join back to public comments.",
+    ),
+    # SAM / USAspending recipients (1)
+    _RelSpec(
+        "usaspending-recipients-sam",
+        "usaspending_recipients", ("uei",), "sam_entities", ("uei",),
+        "many_to_one", "USAspending recipients join SAM.gov entity registrations on UEI.",
+    ),
+    # FCC filings JSON proceeding names -> proceedings (1)
+    _RelSpec(
+        "fcc-filings-proceedings",
+        "fcc_filings",
+        ("proceeding_names_json",),
+        "fcc_proceedings",
+        ("name",),
+        "many_to_many",
+        "FCC ECFS filings list proceeding docket names in JSON matching FCC proceeding records.",
+        match="project_rule",
+        rule_id="urn:civictechdc:spicy-regs:rule:json-array-contains",
+    ),
+)
+
+
+def _concept_custom_properties(table_name: str, col_name: str) -> list[dict[str, Any]]:
+    concept_urn = TABLE_COLUMN_CONCEPTS.get((table_name, col_name))
+    if concept_urn is None:
+        return []
+    meta = SPICYREGS_CONCEPTS[concept_urn]
+    props: list[dict[str, Any]] = [
+        {"vendor": "ddk", "property": "concept", "value": concept_urn},
+        {"vendor": "ddk", "property": "conceptKind", "value": meta["conceptKind"]},
+    ]
+    if meta.get("description"):
+        props.append({
+            "vendor": "ddk",
+            "property": "conceptDescription",
+            "value": meta["description"],
+        })
+    return props
+
+
+def build_spicyregs_relationships(
+    contracts_by_table: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build verified DDK catalog relationships filtered dynamically to present tables and columns."""
+    prop_types_by_table: dict[str, dict[str, str | None]] = {}
+    for table_name, contract in contracts_by_table.items():
+        schemas = contract.get("schema")
+        if not isinstance(schemas, Sequence) or not schemas:
+            continue
+        props = schemas[0].get("properties") if isinstance(schemas[0], Mapping) else ()
+        prop_types_by_table[table_name] = {
+            p["name"]: p.get("logicalType")
+            for p in (props or ())
+            if isinstance(p, Mapping) and isinstance(p.get("name"), str)
+        }
+
+    relationships: list[dict[str, Any]] = []
+    for spec in SPICYREGS_RELATIONSHIP_SPECS:
+        src_cols = prop_types_by_table.get(spec.source_table)
+        tgt_cols = prop_types_by_table.get(spec.target_table)
+        if src_cols is None or tgt_cols is None:
+            continue
+        if any(col not in src_cols for col in spec.source_cols):
+            continue
+        if any(col not in tgt_cols for col in spec.target_cols):
+            continue
+        if spec.match == "equal" and any(
+            src_cols[sc] is not None and tgt_cols[tc] is not None and src_cols[sc] != tgt_cols[tc]
+            for sc, tc in zip(spec.source_cols, spec.target_cols)
+        ):
+            continue
+        entry: dict[str, Any] = {
+            "id": f"urn:civictechdc:spicy-regs:relationship:{spec.slug}",
+            "source": {
+                "dataset": spec.source_table.replace("_", "-"),
+                "paths": [[{"field": col}] for col in spec.source_cols],
+            },
+            "target": {
+                "dataset": spec.target_table.replace("_", "-"),
+                "paths": [[{"field": col}] for col in spec.target_cols],
+            },
+            "match": spec.match,
+            **({"rule": {"id": spec.rule_id, "version": "1.0.0"}} if spec.rule_id else {}),
+            "cardinality": spec.cardinality,
+            "scope": "same_release",
+            "resolution": "unresolved_allowed",
+            "meaning": spec.meaning,
+            "nulls": "skip",
+        }
+        relationships.append(entry)
+    return relationships
 
 _UNIT_NAMES = {
     "s": "second",
@@ -264,6 +597,9 @@ def build_odcs_contract(
         col_desc = col_docs.get(field.name)
         if isinstance(col_desc, str) and col_desc.strip():
             prop["description"] = col_desc.strip()
+        concept_props = _concept_custom_properties(table_spec.name, field.name)
+        if concept_props:
+            prop["customProperties"] = concept_props
         properties.append(prop)
 
     declared_names = {prop["name"] for prop in properties}
@@ -280,6 +616,9 @@ def build_odcs_contract(
             pk_desc = col_docs.get(pk)
             if isinstance(pk_desc, str) and pk_desc.strip():
                 pk_prop["description"] = pk_desc.strip()
+            pk_concept_props = _concept_custom_properties(table_spec.name, pk)
+            if pk_concept_props:
+                pk_prop["customProperties"] = pk_concept_props
             properties.append(pk_prop)
             declared_names.add(pk)
 

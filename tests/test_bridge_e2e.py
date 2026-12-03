@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 from ddk.catalog_access import serve_catalog_read
+from ddk.documents import validate_document
 
 from spicy_regs_ddk_bridge.cli import run_dry_run, run_publish, run_verify_live
 from spicy_regs_ddk_bridge.r2_store import R2ObjectStore
@@ -357,6 +358,7 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
         assert dry_doc["source_mode"] == "live_external"
         assert dry_doc["mirror_snapshots"] is False
         assert dry_doc["digest_mode"] == "live-external-zero-copy"
+        assert dry_doc["relationship_count"] == 6
         assert dry_doc["tables"]["comments"]["partitions"] == 2
         assert dry_doc["tables"]["comments"]["rows"] == 3
         assert any("cfr_sections" in w for w in dry_doc["warnings"])
@@ -375,6 +377,7 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
             store=store,
         )
         assert pub1["status"] == "committed"
+        assert pub1["relationship_count"] == 6
         assert pub1["source_mode"] == "live_external"
         assert pub1["mirror_snapshots"] is False
         assert pub1["snapshots_total"] == 0
@@ -449,6 +452,13 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
         assert ds_by_alias["comments-index"]["role"] == "application"
         assert ds_by_alias["comments-index"]["origin"] == "rule"
         assert ds_by_alias["comments-index"]["tags"] == ["layer:answers"]
+        assert validate_document(catalog_doc, "catalog") == []
+        assert len(catalog_doc["relationships"]) == 6
+        assert {c["concept"] for c in catalog_doc["concepts"]} == {
+            "urn:ddk:regulatory:concept:agency-code",
+            "urn:ddk:regulatory:concept:docket-id",
+            "urn:ddk:regulatory:concept:organization-name",
+        }
 
         read_dockets = serve_catalog_read(
             cat_dir,

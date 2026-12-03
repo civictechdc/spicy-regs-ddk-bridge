@@ -14,7 +14,11 @@ import pytest
 from ddk.documents import validate_document
 from ddk.publication import verify_parquet_schema_parity
 
-from spicy_regs_ddk_bridge.contracts import build_odcs_contract
+from spicy_regs_ddk_bridge.contracts import (
+    SPICYREGS_RELATIONSHIP_SPECS,
+    build_odcs_contract,
+    build_spicyregs_relationships,
+)
 from spicy_regs_ddk_bridge.tables import TABLES_BY_NAME, TableSpec, resolve_selected_tables
 
 
@@ -202,7 +206,25 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
         "physicalType": "string",
         "required": True,
         "description": "Receiving agency's short code (Hive partition column).",
+        "customProperties": [
+            {"vendor": "ddk", "property": "concept", "value": "urn:ddk:regulatory:concept:agency-code"},
+            {"vendor": "ddk", "property": "conceptKind", "value": "identifier"},
+            {
+                "vendor": "ddk",
+                "property": "conceptDescription",
+                "value": (
+                    "Federal agency short acronym used across Regulations.gov, OIRA, "
+                    "and Unified Agenda tables."
+                ),
+            },
+        ],
     }
+    assert any(
+        cp.get("vendor") == "ddk"
+        and cp.get("property") == "concept"
+        and cp.get("value") == "urn:ddk:regulatory:concept:docket-id"
+        for cp in props_by_name["docket_id"].get("customProperties", ())
+    )
     assert "agency_code" in schema_obj["description"]
     assert schema_obj["customProperties"] == [
         {
@@ -232,3 +254,78 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
         partition_keys_by_table={"comments": ("agency_code",)},
     )
     assert batch_res["comments"]["columns"] == [*physical_cols, "agency_code"]
+
+
+def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
+    """All 32 verified relationships build for the full corpus and filter cleanly for subsets."""
+    schemas_by_table: dict[str, pa.Schema] = {
+        "dockets": pa.schema([
+            ("docket_id", pa.string()), ("agency_code", pa.string()), ("rin", pa.string()),
+        ]),
+        "documents": pa.schema([
+            ("document_id", pa.string()), ("docket_id", pa.string()),
+            ("agency_code", pa.string()), ("fr_doc_num", pa.string()),
+        ]),
+        "comments": pa.schema([
+            ("comment_id", pa.string()), ("docket_id", pa.string()),
+            ("organization", pa.string()), ("agency_code", pa.string()),
+        ]),
+        "comments_index": pa.schema([("agency_code", pa.string()), ("docket_id", pa.string())]),
+        "agency_stats": pa.schema([("agency_code", pa.string())]),
+        "feed_summary": pa.schema([("docket_id", pa.string()), ("agency_code", pa.string())]),
+        "agency_monthly_volume": pa.schema([("agency_code", pa.string())]),
+        "docket_daily_comment_volume": pa.schema([("docket_id", pa.string()), ("agency_code", pa.string())]),
+        "rulemaking_lifecycles": pa.schema([("docket_id", pa.string()), ("agency_code", pa.string())]),
+        "fr_docket_links": pa.schema([("docket_id", pa.string()), ("document_number", pa.string())]),
+        "discovery_signals": pa.schema([("agency_code", pa.string())]),
+        "cfr_sections": pa.schema([("granule_id", pa.string()), ("package_id", pa.string())]),
+        "congress_bills": pa.schema([("bill_id", pa.string())]),
+        "unified_agenda": pa.schema([("rin", pa.string()), ("agency_code", pa.string())]),
+        "oira_reviews": pa.schema([("rin", pa.string()), ("agency_code", pa.string())]),
+        "oira_meetings": pa.schema([
+            ("meeting_id", pa.string()), ("rin", pa.string()), ("agency_code", pa.string()),
+        ]),
+        "federal_register": pa.schema([("document_number", pa.string())]),
+        "state_program_approvals": pa.schema([
+            ("document_number", pa.string()), ("jurisdiction", pa.string()),
+        ]),
+        "state_actions": pa.schema([("jurisdiction", pa.string()), ("action_id", pa.int64())]),
+        "state_stages": pa.schema([
+            ("jurisdiction", pa.string()), ("stage_id", pa.int64()), ("action_id", pa.int64()),
+        ]),
+        "state_comments": pa.schema([
+            ("jurisdiction", pa.string()), ("stage_id", pa.int64()), ("comment_id", pa.int64()),
+        ]),
+        "sam_entities": pa.schema([("uei", pa.string())]),
+        "lobbying_filings": pa.schema([("filing_uuid", pa.string())]),
+        "fec_committees": pa.schema([("committee_id", pa.string())]),
+        "org_committee_links": pa.schema([("organization", pa.string()), ("committee_id", pa.string())]),
+        "gao_reports": pa.schema([("report_id", pa.string())]),
+        "crs_reports": pa.schema([("report_id", pa.string())]),
+        "court_dockets": pa.schema([("cl_docket_id", pa.string())]),
+        "usaspending_recipients": pa.schema([("recipient_id", pa.string()), ("uei", pa.string())]),
+        "fcc_proceedings": pa.schema([("name", pa.string())]),
+        "fcc_filings": pa.schema([
+            ("id_submission", pa.string()), ("proceeding_names_json", pa.string()),
+        ]),
+    }
+    contracts = {
+        spec.name: build_odcs_contract(spec, schemas_by_table[spec.name])
+        for spec in resolve_selected_tables("all")
+    }
+    rels = build_spicyregs_relationships(contracts)
+    assert len(rels) == len(SPICYREGS_RELATIONSHIP_SPECS) == 32
+    assert len({r["id"] for r in rels}) == 32
+    fcc_rel = next(r for r in rels if r["source"]["dataset"] == "fcc-filings")
+    assert fcc_rel["match"] == "project_rule"
+    assert fcc_rel["rule"]["id"] == "urn:civictechdc:spicy-regs:rule:json-array-contains"
+
+    # Subset builds only relationships whose both endpoints & columns exist
+    subset_contracts = {k: contracts[k] for k in ("dockets", "documents", "agency_stats")}
+    subset_rels = build_spicyregs_relationships(subset_contracts)
+    assert [r["id"].rsplit(":", 1)[-1] for r in subset_rels] == [
+        "documents-docket",
+        "dockets-agency",
+        "documents-agency",
+    ]
+
