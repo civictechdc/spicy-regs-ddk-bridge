@@ -1,0 +1,197 @@
+"""Tests for ODCS v3.2.0 contract generation across Arrow types and Hive-partitioned comments."""
+
+from __future__ import annotations
+
+import io
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from ddk.documents import validate_document
+from ddk.publication import verify_parquet_schema_parity
+
+from spicy_regs_ddk_bridge.contracts import build_odcs_contract
+from spicy_regs_ddk_bridge.tables import TABLES_BY_NAME, TableSpec, resolve_selected_tables
+
+
+def test_table_registry_covers_all_31_tables() -> None:
+    all_specs = resolve_selected_tables("all")
+    assert len(all_specs) == 31
+    required = {s.name for s in all_specs if s.required}
+    assert required == {"dockets", "documents", "comments", "comments_index", "agency_stats"}
+    assert TABLES_BY_NAME["comments"].is_partitioned is True
+    assert TABLES_BY_NAME["comments"].partition_keys == ("agency_code",)
+
+    subset = resolve_selected_tables("dockets, agency_stats, comments")
+    assert [s.name for s in subset] == ["dockets", "agency_stats", "comments"]
+
+    with pytest.raises(ValueError, match="Unknown spicy-regs table"):
+        resolve_selected_tables("dockets,nonexistent_table")
+
+
+def test_odcs_contract_scalar_and_nested_parity_v2(tmp_path: Path) -> None:
+    """Common Arrow types without decimal/naive-ts pass both single-table and batch Parquet parity."""
+    tbl = pa.table({
+        "id": pa.array(["a", "b"], type=pa.string()),
+        "big_text": pa.array(["long1", "long2"], type=pa.large_string()),
+        "i32": pa.array([1, 2], type=pa.int32()),
+        "i64": pa.array([10, 20], type=pa.int64()),
+        "u64": pa.array([100, 200], type=pa.uint64()),
+        "f32": pa.array([1.25, 2.5], type=pa.float32()),
+        "f64": pa.array([3.5, 4.5], type=pa.float64()),
+        "flag": pa.array([True, False], type=pa.bool_()),
+        "dt": pa.array([date(2026, 1, 1), date(2026, 1, 2)], type=pa.date32()),
+        "ts": pa.array(
+            [
+                datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+                datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc),
+            ],
+            type=pa.timestamp("us", tz="UTC"),
+        ),
+        "tags": pa.array([["x"], ["y", "z"]], type=pa.list_(pa.string())),
+        "meta": pa.array([{"k": "a", "n": 1}, {"k": "b", "n": 2}], type=pa.struct([
+            pa.field("k", pa.string()),
+            pa.field("n", pa.int64()),
+        ])),
+    })
+    pq_path = tmp_path / "rich_v2.parquet"
+    pq.write_table(tbl, pq_path)
+
+    spec = TableSpec(name="rich_v2", upstream_key="rich_v2.parquet")
+    contract = build_odcs_contract(
+        spec,
+        pq.read_schema(pq_path),
+        table_doc={"summary": "Test rich table", "columns": {"id": "Primary ID"}},
+    )
+    assert contract["apiVersion"] == "v3.2.0"
+    assert contract["kind"] == "DataContract"
+    assert validate_document(contract, "dataset") == []
+
+    parity = verify_parquet_schema_parity(pq_path, contract, table_name="rich_v2")
+    assert parity["status"] == "passed"
+    props_by_name = {p["name"]: p for p in contract["schema"][0]["properties"]}
+    assert props_by_name["id"]["description"] == "Primary ID"
+    assert props_by_name["big_text"]["physicalType"] == "large_string"
+    assert props_by_name["u64"]["physicalType"] == "uint64"
+
+
+def test_odcs_contract_v3_types_decimal_binary_naive_timestamp_and_map(tmp_path: Path) -> None:
+    """Decimal, binary, and timezone-naive timestamps trigger consistent V3 ODCS contracts and pass parity."""
+    tbl = pa.table({
+        "id": pa.array(["x", "y"], type=pa.string()),
+        "i32": pa.array([1, 2], type=pa.int32()),
+        "i64": pa.array([10, 20], type=pa.int64()),
+        "u64": pa.array([100, 200], type=pa.uint64()),
+        "f32": pa.array([0.5, 1.5], type=pa.float32()),
+        "f64": pa.array([1.25, 2.25], type=pa.float64()),
+        "flag": pa.array([True, False], type=pa.bool_()),
+        "raw": pa.array([b"abc", b"def"], type=pa.binary()),
+        "dt": pa.array([date(2026, 2, 1), date(2026, 2, 2)], type=pa.date32()),
+        "ts_naive": pa.array(
+            [datetime(2026, 2, 1, 8, 30), datetime(2026, 2, 2, 9, 45)],
+            type=pa.timestamp("us"),
+        ),
+        "ts_utc": pa.array(
+            [
+                datetime(2026, 2, 1, 8, 30, tzinfo=timezone.utc),
+                datetime(2026, 2, 2, 9, 45, tzinfo=timezone.utc),
+            ],
+            type=pa.timestamp("us", tz="UTC"),
+        ),
+        "amt": pa.array([Decimal("12.34"), Decimal("56.78")], type=pa.decimal128(10, 2)),
+        "tags": pa.array([["a"], ["b"]], type=pa.list_(pa.string())),
+        "nested": pa.array([{"sub": 1}, {"sub": 2}], type=pa.struct([pa.field("sub", pa.int64())])),
+    })
+    pq_path = tmp_path / "rich_v3.parquet"
+    pq.write_table(tbl, pq_path)
+
+    spec = TableSpec(name="rich_v3", upstream_key="rich_v3.parquet")
+    contract = build_odcs_contract(spec, pq.read_schema(pq_path))
+    assert validate_document(contract, "dataset") == []
+
+    parity = verify_parquet_schema_parity(pq_path, contract, table_name="rich_v3")
+    assert parity["status"] == "passed"
+    assert parity["profile"] == "urn:ddk:metadata:arrow-odcs:3"
+
+    # Also verify time and map types generate valid ODCS v3.2.0 contracts without crashing
+    extra_schema = pa.schema([
+        pa.field("tm", pa.time64("us")),
+        pa.field("attrs", pa.map_(pa.string(), pa.int64())),
+        pa.field("fixed_bin", pa.binary(16)),
+        pa.field("big_dec", pa.decimal256(40, 4)),
+    ])
+    extra_contract = build_odcs_contract(
+        TableSpec(name="extra_types", upstream_key="extra_types.parquet"),
+        extra_schema,
+    )
+    assert validate_document(extra_contract, "dataset") == []
+    extra_props = {p["name"]: p for p in extra_contract["schema"][0]["properties"]}
+    assert extra_props["attrs"]["logicalType"] == "map"
+    assert extra_props["fixed_bin"]["physicalType"] == "fixed[16]"
+    assert extra_props["big_dec"]["physicalType"] == "decimal256(40,4)"
+    assert time(12, 0).isoformat()
+
+
+def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Path) -> None:
+    """comments ODCS schema must have 15 physical cols (omitting agency_code) while noting partition key."""
+    physical_cols = [
+        "comment_id",
+        "docket_id",
+        "first_name",
+        "last_name",
+        "organization",
+        "category",
+        "title",
+        "comment",
+        "document_type",
+        "posted_date",
+        "modify_date",
+        "receive_date",
+        "attachments_json",
+        "text_content",
+        "text_extraction_status",
+    ]
+    tbl = pa.table({col: pa.array(["v1"], type=pa.string()) for col in physical_cols})
+    pq_path = tmp_path / "comments_part.parquet"
+    pq.write_table(tbl, pq_path)
+    raw = pq_path.read_bytes()
+
+    table_doc = {
+        "summary": "Public comments partitioned by agency_code.",
+        "columns": {
+            "comment_id": "Unique comment ID.",
+            "agency_code": "Receiving agency's short code (Hive partition column).",
+        },
+    }
+    contract = build_odcs_contract(
+        TABLES_BY_NAME["comments"],
+        pq.read_schema(io.BytesIO(raw)),
+        table_doc=table_doc,
+    )
+    assert validate_document(contract, "dataset") == []
+
+    schema_obj = contract["schema"][0]
+    prop_names = [p["name"] for p in schema_obj["properties"]]
+    assert len(prop_names) == 15
+    assert prop_names == physical_cols
+    assert "agency_code" not in prop_names
+    assert "agency_code" in schema_obj["description"]
+    assert schema_obj["customProperties"] == [
+        {
+            "property": "hive_partition_keys",
+            "value": [
+                {
+                    "name": "agency_code",
+                    "description": "Receiving agency's short code (Hive partition column).",
+                }
+            ],
+        }
+    ]
+
+    # Must pass both single-table and batch parity checks!
+    assert verify_parquet_schema_parity(pq_path, contract, table_name="comments")["status"] == "passed"
+    batch_res = verify_parquet_schema_parity({"comments": contract}, {"comments": raw})
+    assert batch_res["comments"]["columns"] == physical_cols

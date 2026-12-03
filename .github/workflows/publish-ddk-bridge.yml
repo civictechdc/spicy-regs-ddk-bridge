@@ -1,0 +1,118 @@
+name: Publish Spicy Regs DDK Bridge
+
+on:
+  schedule:
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Bridge execution mode"
+        required: true
+        default: "publish"
+        type: choice
+        options:
+          - dry-run
+          - publish
+          - verify-live
+      tables:
+        description: "Comma-separated table names or 'all'"
+        required: true
+        default: "all"
+        type: string
+      retain_releases:
+        description: "Number of recent releases whose snapshots are retained"
+        required: true
+        default: "5"
+        type: string
+
+concurrency:
+  group: spicy-regs-ddk-bridge-${{ github.event.inputs.mode || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync runtime dependencies
+        run: uv sync --frozen
+
+      - name: Run spicy-regs-ddk-bridge
+        id: bridge
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          MODE: ${{ inputs.mode || 'publish' }}
+          TABLES: ${{ inputs.tables || 'all' }}
+          RETAIN_RELEASES: ${{ inputs.retain_releases || '5' }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL || secrets.R2_PUBLIC_URL }}
+        run: |
+          mkdir -p output
+          args=(--tables "$TABLES" --retain-releases "$RETAIN_RELEASES" --output output/receipt.json)
+          if [ "$MODE" = "publish" ]; then
+            args=(--publish "${args[@]}")
+          elif [ "$MODE" = "verify-live" ]; then
+            args=(--verify-live --output output/receipt.json)
+          else
+            args=(--dry-run "${args[@]}")
+          fi
+          uv run --no-sync spicy-regs-ddk-bridge "${args[@]}"
+
+      - name: Write GitHub Step Summary
+        if: always() && hashFiles('output/receipt.json') != ''
+        run: |
+          uv run --no-sync python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          doc = json.loads(Path("output/receipt.json").read_text(encoding="utf-8"))
+          print(f"## spicy-regs-ddk-bridge (`{doc.get('action')}`): `{doc.get('status')}`")
+          print()
+          print(f"- **Release ID:** `{doc.get('release_id', 'n/a')}`")
+          print(f"- **Pointer Key:** `{doc.get('pointer_key', 'n/a')}`")
+          print(f"- **Public Base URL:** {doc.get('public_base_url', 'n/a')}")
+          if "snapshots_total" in doc:
+              print(
+                  f"- **Snapshots:** total={doc['snapshots_total']}, "
+                  f"reused={doc.get('snapshots_reused', 0)}, "
+                  f"uploaded={doc.get('snapshots_uploaded', 0)}, "
+                  f"copied={doc.get('snapshots_copied', 0)}"
+              )
+          if "total_rows" in doc:
+              print(f"- **Total Rows:** {doc['total_rows']:,} ({doc.get('total_bytes', 0):,} bytes)")
+          warnings = doc.get("warnings") or []
+          if warnings:
+              print("\n### Warnings")
+              for w in warnings:
+                  print(f"- {w}")
+          tables = doc.get("tables") or {}
+          if tables:
+              print("\n### Tables")
+              print("| Table | Rows | Partitions | Bytes |")
+              print("| --- | ---: | ---: | ---: |")
+              for name, info in tables.items():
+                  print(f"| `{name}` | {info['rows']:,} | {info['partitions']} | {info['byte_size']:,} |")
+          PY
+
+      - name: Upload receipt artifact
+        if: always() && hashFiles('output/receipt.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-receipt
+          path: output/receipt.json
+          retention-days: 14

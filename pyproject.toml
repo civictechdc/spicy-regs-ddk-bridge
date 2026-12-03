@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spicy-regs-ddk-bridge"
+version = "0.1.0"
+description = "Read-only DDK external-generation sidecar bridge for civictechdc/spicy-regs"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "data-design-kit",
+    "pyarrow>=18.0",
+    "pyyaml>=6.0",
+    "boto3>=1.35",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+spicy-regs-ddk-bridge = "spicy_regs_ddk_bridge.cli:main"
+
+[tool.uv.sources]
+data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "4db4c02ca000c8bb81ac5e903ea877df4fd7fb74" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spicy_regs_ddk_bridge"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

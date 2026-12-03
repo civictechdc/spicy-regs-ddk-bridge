@@ -1,0 +1,524 @@
+"""Unit tests for ETag-incremental snapshot sync, same-bucket copy, 404 skipping, and pruning."""
+
+from __future__ import annotations
+
+import http.server
+import io
+import socketserver
+import threading
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from botocore.exceptions import ClientError
+from ddk.catalog_access import CatalogError
+
+from spicy_regs_ddk_bridge.r2_store import R2ObjectStore
+from spicy_regs_ddk_bridge.snapshots import (
+    empty_snapshot_state,
+    prune_expired_snapshots,
+    record_release_in_state,
+    sync_snapshots,
+)
+from spicy_regs_ddk_bridge.tables import TableSpec
+from spicy_regs_ddk_bridge.upstream import UpstreamProbe, discover_upstream_tables
+
+
+def _make_parquet_bytes(tbl: pa.Table) -> bytes:
+    buf = io.BytesIO()
+    pq.write_table(tbl, buf)
+    return buf.getvalue()
+
+
+class _FakeS3Body:
+    def __init__(self, data: bytes) -> None:
+        self._stream = io.BytesIO(data)
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._stream.read(amt)
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+class _FakeBoto3S3Client:
+    """Thread-safe fake boto3 S3 client simulating R2 CAS headers, copy_object, and pagination."""
+
+    def __init__(self, shared_state: dict[str, Any]) -> None:
+        self._state = shared_state
+        self.thread_id = threading.get_ident()
+
+    def _objects(self) -> dict[str, dict[str, Any]]:
+        return self._state["objects"]
+
+    def _lock(self) -> threading.Lock:
+        return self._state["lock"]
+
+    def _err(self, code: str, status: int, message: str) -> ClientError:
+        return ClientError(
+            {"Error": {"Code": code, "Message": message}, "ResponseMetadata": {"HTTPStatusCode": status}},
+            "S3Mock",
+        )
+
+    def head_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+        with self._lock():
+            obj = self._objects().get((Bucket, Key))
+            if obj is None:
+                raise self._err("404", 404, f"Missing {Key}")
+            return {
+                "ContentLength": len(obj["data"]),
+                "ETag": obj["etag"],
+                "ContentType": obj["content_type"],
+                "LastModified": obj["last_modified"],
+            }
+
+    def get_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Range: str | None = None,
+        IfMatch: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock():
+            obj = self._objects().get((Bucket, Key))
+            if obj is None:
+                raise self._err("NoSuchKey", 404, f"Missing {Key}")
+            if IfMatch is not None and obj["etag"] != IfMatch:
+                raise self._err("PreconditionFailed", 412, "ETag mismatch")
+            data = obj["data"]
+            if Range is not None:
+                # bytes=start-end
+                spec = Range.removeprefix("bytes=")
+                s_str, e_str = spec.split("-", 1)
+                data = data[int(s_str) : int(e_str) + 1]
+            return {"Body": _FakeS3Body(data), "ETag": obj["etag"]}
+
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: Any,
+        ContentType: str = "application/octet-stream",
+        CacheControl: str | None = None,
+        IfMatch: str | None = None,
+        IfNoneMatch: str | None = None,
+    ) -> dict[str, Any]:
+        raw = Body if isinstance(Body, (bytes, bytearray)) else Body.read()
+        raw = bytes(raw)
+        with self._lock():
+            existing = self._objects().get((Bucket, Key))
+            if IfNoneMatch == "*" and existing is not None:
+                raise self._err("PreconditionFailed", 412, f"Object {Key} already exists")
+            if IfMatch is not None and (existing is None or existing["etag"] != IfMatch):
+                raise self._err("PreconditionFailed", 412, f"If-Match failed for {Key}")
+            etag = f'"{sha256(raw).hexdigest()[:32]}"'
+            self._objects()[(Bucket, Key)] = {
+                "data": raw,
+                "etag": etag,
+                "content_type": ContentType,
+                "cache_control": CacheControl,
+                "last_modified": datetime.now(timezone.utc),
+            }
+            self._state["puts"].append(Key)
+            return {"ETag": etag}
+
+    def copy_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        CopySource: dict[str, str],
+        MetadataDirective: str | None = None,
+        ContentType: str | None = None,
+        CacheControl: str | None = None,
+    ) -> dict[str, Any]:
+        src_bkt = CopySource["Bucket"]
+        src_key = CopySource["Key"]
+        with self._lock():
+            src = self._objects().get((src_bkt, src_key))
+            if src is None:
+                raise self._err("NoSuchKey", 404, f"Copy source missing: {src_key}")
+            self._objects()[(Bucket, Key)] = {
+                "data": src["data"],
+                "etag": src["etag"],
+                "content_type": ContentType or src["content_type"],
+                "cache_control": CacheControl or src.get("cache_control"),
+                "last_modified": datetime.now(timezone.utc),
+            }
+            self._state["copies"].append((src_key, Key))
+            return {"CopyObjectResult": {"ETag": src["etag"]}}
+
+    def list_objects_v2(
+        self,
+        *,
+        Bucket: str,
+        Prefix: str = "",
+        ContinuationToken: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock():
+            matched = sorted(
+                (k, meta)
+                for (b, k), meta in self._objects().items()
+                if b == Bucket and k.startswith(Prefix)
+            )
+        start = int(ContinuationToken) if ContinuationToken else 0
+        page_size = 2  # force pagination in tests!
+        page = matched[start : start + page_size]
+        next_idx = start + page_size
+        is_trunc = next_idx < len(matched)
+        return {
+            "Contents": [
+                {
+                    "Key": k,
+                    "Size": len(meta["data"]),
+                    "ETag": meta["etag"],
+                    "LastModified": meta["last_modified"],
+                }
+                for k, meta in page
+            ],
+            "IsTruncated": is_trunc,
+            **({"NextContinuationToken": str(next_idx)} if is_trunc else {}),
+        }
+
+    def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> dict[str, Any]:
+        deleted = []
+        with self._lock():
+            for entry in Delete.get("Objects") or ():
+                key = entry["Key"]
+                if (Bucket, key) in self._objects():
+                    del self._objects()[(Bucket, key)]
+                deleted.append({"Key": key})
+                self._state["deletes"].append(key)
+        return {"Deleted": deleted, "Errors": []}
+
+
+def _make_fake_r2_store(bucket: str = "test-bkt") -> tuple[R2ObjectStore, dict[str, Any]]:
+    shared: dict[str, Any] = {
+        "objects": {},
+        "lock": threading.Lock(),
+        "puts": [],
+        "copies": [],
+        "deletes": [],
+    }
+    store = R2ObjectStore(bucket=bucket, client_factory=lambda: _FakeBoto3S3Client(shared))
+    return store, shared
+
+
+class _SimpleHttpFixtureServer:
+    def __init__(self) -> None:
+        self.files: dict[str, tuple[bytes, str]] = {}
+        self.get_paths: list[str] = []
+        self.head_paths: list[str] = []
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_HEAD(self) -> None:
+                path = self.path.lstrip("/")
+                parent.head_paths.append(path)
+                entry = parent.files.get(path)
+                if entry is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                raw, etag = entry
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("ETag", etag)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Last-Modified", "Wed, 02 Dec 2026 12:00:00 GMT")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                path = self.path.lstrip("/")
+                rng = self.headers.get("Range")
+                if rng is None:
+                    parent.get_paths.append(path)
+                entry = parent.files.get(path)
+                if entry is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                raw, etag = entry
+                if rng and rng.startswith("bytes="):
+                    s_str, e_str = rng.removeprefix("bytes=").split("-", 1)
+                    s, e = int(s_str), min(int(e_str), len(raw) - 1)
+                    chunk = raw[s : e + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s}-{e}/{len(raw)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("ETag", etag)
+                self.end_headers()
+                self.wfile.write(raw)
+
+        class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self._srv = _Server(("127.0.0.1", 0), _Handler)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def __enter__(self) -> _SimpleHttpFixtureServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def test_r2_store_cas_and_thread_isolation() -> None:
+    store, _shared = _make_fake_r2_store("bkt")
+    assert store.thread_safe is True
+
+    # Missing key raises CATALOG-OBJECT-MISSING
+    with pytest.raises(CatalogError) as missing:
+        store.head_object("does/not/exist.json")
+    assert missing.value.code == "CATALOG-OBJECT-MISSING"
+
+    res1 = store.put_bytes("a/b.json", b'{"v":1}', content_type="application/json", if_none_match=True)
+    with pytest.raises(CatalogError) as conflict:
+        store.put_bytes("a/b.json", b'{"v":2}', content_type="application/json", if_none_match=True)
+    assert conflict.value.code == "CATALOG-REMOTE-CONFLICT"
+
+    with pytest.raises(CatalogError) as mismatch:
+        store.put_bytes("a/b.json", b'{"v":2}', content_type="application/json", if_match='"wrong"')
+    assert mismatch.value.code == "CATALOG-REMOTE-CONFLICT"
+
+    res2 = store.put_bytes("a/b.json", b'{"v":2}', content_type="application/json", if_match=res1["etag"])
+    assert res2["etag"] != res1["etag"]
+    assert store.get_bytes("a/b.json") == b'{"v":2}'
+
+    # Distinct thread-local S3 clients across threads
+    ids = set()
+    def _worker() -> None:
+        ids.add(store._client().thread_id)
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(ids) == 4
+
+
+def test_etag_incremental_sync_and_same_bucket_copy() -> None:
+    dockets_v1 = _make_parquet_bytes(pa.table({"docket_id": ["D1"]}))
+    dockets_v2 = _make_parquet_bytes(pa.table({"docket_id": ["D1", "D2"]}))
+    stats_v1 = _make_parquet_bytes(pa.table({"agency_code": ["EPA"], "docket_count": [1]}))
+
+    with _SimpleHttpFixtureServer() as srv:
+        srv.files["dockets.parquet"] = (dockets_v1, '"etag-d-1"')
+        srv.files["agency_stats.parquet"] = (stats_v1, '"etag-s-1"')
+
+        store, shared = _make_fake_r2_store("sync-bkt")
+        specs = (
+            TableSpec("dockets", "dockets.parquet", required=True),
+            TableSpec("agency_stats", "agency_stats.parquet", required=True),
+        )
+        probes1, warnings1 = discover_upstream_tables(
+            specs, base_url=srv.base_url, allow_insecure_http=True, max_workers=4
+        )
+        assert warnings1 == []
+        flat_probes1 = [probes1["dockets"][0], probes1["agency_stats"][0]]
+
+        # 1. Initial sync downloads & uploads both
+        synced1, state1 = sync_snapshots(
+            flat_probes1,
+            store=store,
+            state=empty_snapshot_state(),
+            snapshot_prefix="ddk/snapshots",
+            max_workers=4,
+        )
+        assert len(srv.get_paths) == 2
+        assert all(not s.reused and s.copy_mode == "stream-upload" for s in synced1)
+        snap_d1 = synced1[0].snapshot_key
+        snap_s1 = synced1[1].snapshot_key
+        assert snap_d1.startswith("ddk/snapshots/dockets/")
+        assert len(shared["puts"]) == 2
+
+        # 2. Second run with unchanged ETags reuses zero-copy without ANY full HTTP GET!
+        srv.get_paths.clear()
+        shared["puts"].clear()
+        synced2, state2 = sync_snapshots(
+            flat_probes1,
+            store=store,
+            state=state1,
+            snapshot_prefix="ddk/snapshots",
+            max_workers=4,
+        )
+        assert srv.get_paths == []
+        assert shared["puts"] == []
+        assert all(s.reused and s.copy_mode == "reused" for s in synced2)
+        assert synced2[0].snapshot_key == snap_d1
+        assert synced2[1].snapshot_key == snap_s1
+
+        # 3. Only dockets changes -> only dockets is re-downloaded; agency_stats stays reused
+        srv.files["dockets.parquet"] = (dockets_v2, '"etag-d-2"')
+        probes3, _ = discover_upstream_tables(
+            specs, base_url=srv.base_url, allow_insecure_http=True, max_workers=4
+        )
+        flat_probes3 = [probes3["dockets"][0], probes3["agency_stats"][0]]
+        synced3, _state3 = sync_snapshots(
+            flat_probes3,
+            store=store,
+            state=state2,
+            snapshot_prefix="ddk/snapshots",
+            max_workers=4,
+        )
+        assert srv.get_paths == ["dockets.parquet"]
+        assert synced3[0].reused is False
+        assert synced3[0].snapshot_key != snap_d1
+        assert synced3[1].reused is True
+        assert synced3[1].snapshot_key == snap_s1
+
+        # 4. Same-bucket copy uses server-side copy_object without HTTP GET
+        srv.get_paths.clear()
+        shared["copies"].clear()
+        store.put_bytes("dockets.parquet", dockets_v2)
+        head_r2 = store.head_object("dockets.parquet")
+        probe_sb = UpstreamProbe(
+            table_name="dockets",
+            upstream_key="dockets.parquet",
+            url=f"{srv.base_url}/dockets.parquet",
+            size=len(dockets_v2),
+            etag=head_r2["etag"],
+            last_modified="2026-12-02T12:00:00Z",
+            rows=2,
+            footer_sha256=probes3["dockets"][0].footer_sha256,
+            arrow_schema=probes3["dockets"][0].arrow_schema,
+            partition_values={},
+        )
+        synced_sb, _ = sync_snapshots(
+            [probe_sb],
+            store=store,
+            state=empty_snapshot_state(),
+            snapshot_prefix="ddk/same-bucket-snapshots",
+            same_bucket_copy=True,
+            max_workers=2,
+        )
+        assert srv.get_paths == []
+        assert synced_sb[0].copy_mode == "same-bucket-copy"
+        assert len(shared["copies"]) == 1
+
+
+def test_discovery_404_skipping_for_optional_tables_and_missing_comment_agencies() -> None:
+    dockets = _make_parquet_bytes(pa.table({"docket_id": ["D1"]}))
+    idx = _make_parquet_bytes(pa.table({
+        "agency_code": ["EPA", "MISSING_AG"],
+        "docket_id": ["D1", "D2"],
+        "year": [2026, 2026],
+        "month": [12, 12],
+        "row_count": [1, 1],
+    }))
+    epa_comments = _make_parquet_bytes(pa.table({"comment_id": ["C1"], "docket_id": ["D1"]}))
+
+    with _SimpleHttpFixtureServer() as srv:
+        srv.files["dockets.parquet"] = (dockets, '"e1"')
+        srv.files["comments_index.parquet"] = (idx, '"e2"')
+        srv.files["comments/agency/agency_code=EPA/part-0.parquet"] = (epa_comments, '"e3"')
+
+        specs = (
+            TableSpec("dockets", "dockets.parquet", required=True),
+            TableSpec("comments_index", "comments_index.parquet", required=True),
+            TableSpec(
+                "comments",
+                "comments/agency/agency_code={agency_code}/part-0.parquet",
+                required=True,
+                is_partitioned=True,
+                partition_keys=("agency_code",),
+            ),
+            TableSpec("cfr_sections", "cfr_sections.parquet", required=False),
+        )
+        probes, warnings = discover_upstream_tables(
+            specs, base_url=srv.base_url, allow_insecure_http=True, max_workers=4
+        )
+        assert "cfr_sections" not in probes
+        assert [p.partition_values["agency_code"] for p in probes["comments"]] == ["EPA"]
+        assert any("cfr_sections" in w and "404" in w for w in warnings)
+        assert any("MISSING_AG" in w and "404" in w for w in warnings)
+
+        # Required table 404 raises CATALOG-OBJECT-MISSING
+        with pytest.raises(CatalogError) as req_exc:
+            discover_upstream_tables(
+                (TableSpec("documents", "documents.parquet", required=True),),
+                base_url=srv.base_url,
+                allow_insecure_http=True,
+            )
+        assert req_exc.value.code == "CATALOG-OBJECT-MISSING"
+
+
+def test_prune_expired_snapshots_retains_releases_and_min_age_window() -> None:
+    store, shared = _make_fake_r2_store("prune-bkt")
+    now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+    old_ts = now - timedelta(hours=48)
+    recent_ts = now - timedelta(hours=2)
+
+    state = empty_snapshot_state()
+    for rel_idx in range(1, 7):
+        key = f"ddk/snapshots/dockets/{rel_idx:064x}.parquet"
+        store.put_bytes(key, f"payload-{rel_idx}".encode())
+        shared["objects"][("prune-bkt", key)]["last_modified"] = old_ts
+        state = record_release_in_state(
+            state,
+            release_id=f"{rel_idx:064x}",
+            snapshot_keys=[key],
+        )
+
+    # Add two unreferenced snapshots: one old (48h -> delete) and one recent (2h -> keep)
+    orphan_old = f"ddk/snapshots/dockets/{'a' * 64}.parquet"
+    orphan_recent = f"ddk/snapshots/dockets/{'b' * 64}.parquet"
+    store.put_bytes(orphan_old, b"old-orphan")
+    shared["objects"][("prune-bkt", orphan_old)]["last_modified"] = old_ts
+    store.put_bytes(orphan_recent, b"recent-orphan")
+    shared["objects"][("prune-bkt", orphan_recent)]["last_modified"] = recent_ts
+
+    # Dry run deletes nothing but reports release #1 (oldest beyond retain_releases=5) + orphan_old
+    dry_res = prune_expired_snapshots(
+        store,
+        snapshot_prefix="ddk/snapshots",
+        state=state,
+        retain_releases=5,
+        min_age_hours=24.0,
+        dry_run=True,
+        now=now,
+    )
+    rel1_key = f"ddk/snapshots/dockets/{1:064x}.parquet"
+    assert set(dry_res["candidates"]) == {rel1_key, orphan_old}
+    assert dry_res["deleted"] == []
+    assert dry_res["skipped_recent_count"] == 1
+    assert store.head_object(rel1_key)["size"] > 0
+
+    # Apply prune
+    applied = prune_expired_snapshots(
+        store,
+        snapshot_prefix="ddk/snapshots",
+        state=state,
+        retain_releases=5,
+        min_age_hours=24.0,
+        dry_run=False,
+        now=now,
+    )
+    assert set(applied["deleted"]) == {rel1_key, orphan_old}
+    with pytest.raises(CatalogError):
+        store.head_object(rel1_key)
+    with pytest.raises(CatalogError):
+        store.head_object(orphan_old)
+    # Latest 5 releases + recent orphan remain intact
+    for rel_idx in range(2, 7):
+        assert store.head_object(f"ddk/snapshots/dockets/{rel_idx:064x}.parquet")["size"] > 0
+    assert store.head_object(orphan_recent)["size"] > 0
