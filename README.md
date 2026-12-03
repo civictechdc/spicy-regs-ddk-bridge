@@ -45,11 +45,11 @@ Add this entry to your `ddk-viewer` Cloudflare Worker `DDK_CATALOG_REGISTRATIONS
 ```json
 [
   {
-    "id": "civictechdc-spicy-regs",
+    "id": "spicyregs",
     "prefix": "",
     "publicBaseUrl": "https://civictechdc-data.spicygov.ai",
     "pointerKey": "ddk-catalogs/civictechdc-spicy-regs/current.json",
-    "navigationLabel": "Civic Tech DC — Spicy Regs"
+    "navigationLabel": "SpicyRegs"
   }
 ]
 ```

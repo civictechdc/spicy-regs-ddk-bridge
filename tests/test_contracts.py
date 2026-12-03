@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from collections import Counter
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -24,6 +25,23 @@ def test_table_registry_covers_all_31_tables() -> None:
     assert required == {"dockets", "documents", "comments", "comments_index", "agency_stats"}
     assert TABLES_BY_NAME["comments"].is_partitioned is True
     assert TABLES_BY_NAME["comments"].partition_keys == ("agency_code",)
+
+    layer_counts = Counter(s.layer for s in all_specs)
+    assert dict(layer_counts) == {"source": 21, "extracted": 1, "linked": 3, "answers": 6}
+    for s in all_specs:
+        assert s.role in {"original", "source_record", "derived", "application", "evidence"}
+        assert s.origin in {"publisher", "third_party", "rule", "human", "model"}
+    assert TABLES_BY_NAME["court_dockets"].origin == "third_party"
+    spa = TABLES_BY_NAME["state_program_approvals"]
+    assert (spa.layer, spa.role) == ("extracted", "derived")
+    assert (TABLES_BY_NAME["fr_docket_links"].layer, TABLES_BY_NAME["fr_docket_links"].role) == (
+        "linked",
+        "derived",
+    )
+    assert (TABLES_BY_NAME["agency_stats"].layer, TABLES_BY_NAME["agency_stats"].role) == (
+        "answers",
+        "application",
+    )
 
     subset = resolve_selected_tables("dockets, agency_stats, comments")
     assert [s.name for s in subset] == ["dockets", "agency_stats", "comments"]

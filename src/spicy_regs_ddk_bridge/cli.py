@@ -351,10 +351,48 @@ def _build_external_tables(
                 description=str((descriptions.get(spec.name) or {}).get("summary") or "") or None,
                 normalize_arrow_encodings=True,
                 check_column_order=True,
+                **_filter_supported_kwargs(
+                    ExternalTableSpec,
+                    role=spec.role,
+                    origin=spec.origin,
+                    layer=spec.layer,
+                ),
             )
         )
 
     return contracts_by_table, external_tables, member_urls, url_by_key
+
+
+def _build_spicyregs_product(
+    contracts_by_table: Mapping[str, Mapping[str, Any]],
+    *,
+    version: str = "1.0.0",
+) -> dict[str, Any]:
+    """Construct the ODPS v1.1.0 DataProduct descriptor for Civic Tech DC SpicyRegs."""
+    output_ports = []
+    for table_name, contract in contracts_by_table.items():
+        alias = table_name.replace("_", "-")
+        output_ports.append({
+            "name": alias,
+            "version": str(contract.get("version") or version),
+            "contractId": str(contract.get("id") or f"urn:ddk:contract:civictechdc-spicy-regs:{table_name}"),
+        })
+    return {
+        "apiVersion": "v1.1.0",
+        "kind": "DataProduct",
+        "id": "urn:civictechdc:product:spicyregs",
+        "name": "SpicyRegs",
+        "version": version,
+        "status": "active",
+        "domain": "rulemaking",
+        "description": {
+            "purpose": (
+                "Zero-copy DDK catalog and Apache Iceberg v2 bridge over public "
+                "civictechdc/spicy-regs Parquet tables at https://data.spicy-regs.dev."
+            ),
+        },
+        "outputPorts": output_ports,
+    }
 
 
 def run_dry_run(
@@ -440,12 +478,14 @@ def run_dry_run(
 
     with TemporaryDirectory(prefix="spicy-ddk-dryrun-") as tmp_dir:
         tmp_root = Path(tmp_dir)
+        product = _build_spicyregs_product(contracts_by_table)
         bundle = build_external_generation_bundle(
             tables=external_tables,
             destination=dest,
             output_dir=tmp_root / "catalog",
             bundle_dir=tmp_root / "bundle",
             dataset=DEFAULT_DATASET_ID,
+            product=product,
             expected_pointer=exp_pointer,
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,
@@ -609,12 +649,14 @@ def run_publish(
 
     with TemporaryDirectory(prefix="spicy-ddk-pub-") as tmp_dir:
         tmp_root = Path(tmp_dir)
+        product = _build_spicyregs_product(contracts_by_table)
         bundle = build_external_generation_bundle(
             tables=external_tables,
             destination=dest,
             output_dir=tmp_root / "catalog",
             bundle_dir=tmp_root / "bundle",
             dataset=DEFAULT_DATASET_ID,
+            product=product,
             expected_pointer=exp_pointer,
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,

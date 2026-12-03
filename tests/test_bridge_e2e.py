@@ -436,6 +436,20 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
         assert live_ver2["release_id"] == pub1["release_id"]
 
         cat_dir, lock_sha = _mount_published_catalog(srv, tmp_path / "mounted_cat")
+        catalog_doc = json.loads((cat_dir / "catalog.ddk.json").read_text(encoding="utf-8"))
+        assert [p["name"] for p in catalog_doc["products"]] == ["SpicyRegs"]
+        ds_by_alias = {ds["alias"]: ds for ds in catalog_doc["datasets"]}
+        assert ds_by_alias["dockets"]["role"] == "source_record"
+        assert ds_by_alias["dockets"]["origin"] == "publisher"
+        assert ds_by_alias["dockets"]["tags"] == ["layer:source"]
+        assert ds_by_alias["comments"]["tags"] == ["layer:source"]
+        assert ds_by_alias["agency-stats"]["role"] == "application"
+        assert ds_by_alias["agency-stats"]["origin"] == "rule"
+        assert ds_by_alias["agency-stats"]["tags"] == ["layer:answers"]
+        assert ds_by_alias["comments-index"]["role"] == "application"
+        assert ds_by_alias["comments-index"]["origin"] == "rule"
+        assert ds_by_alias["comments-index"]["tags"] == ["layer:answers"]
+
         read_dockets = serve_catalog_read(
             cat_dir,
             expected_lock_sha256=lock_sha,
