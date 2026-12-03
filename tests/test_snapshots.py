@@ -304,16 +304,26 @@ def test_r2_store_cas_and_thread_isolation() -> None:
     assert res2["etag"] != res1["etag"]
     assert store.get_bytes("a/b.json") == b'{"v":2}'
 
-    # Distinct thread-local S3 clients across threads
-    ids = set()
+    # Distinct thread-local S3 clients across concurrent threads + intra-thread reuse
+    clients: list[tuple[Any, bool]] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
     def _worker() -> None:
-        ids.add(store._client().thread_id)
+        c1 = store._client()
+        c2 = store._client()
+        barrier.wait(timeout=10)
+        with lock:
+            clients.append((c1, c1 is c2))
+
     threads = [threading.Thread(target=_worker) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(ids) == 4
+    assert len(clients) == 4
+    assert all(same for _, same in clients)
+    assert len({id(client) for client, _ in clients}) == 4
 
 
 def test_etag_incremental_sync_and_same_bucket_copy() -> None:
