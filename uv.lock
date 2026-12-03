@@ -337,7 +337,7 @@ wheels = [
 [[package]]
 name = "data-design-kit"
 version = "0.2.0"
-source = { git = "https://github.com/mikewolfd/data-design-kit.git?rev=3e2127852b699a74f75c9cafb9d6430666331d48#3e2127852b699a74f75c9cafb9d6430666331d48" }
+source = { git = "https://github.com/mikewolfd/data-design-kit.git?rev=47a5b94c6e46611c11dba7ea1e2a4d87bd438259#47a5b94c6e46611c11dba7ea1e2a4d87bd438259" }
 dependencies = [
     { name = "blake3" },
     { name = "jsonschema" },
@@ -1058,7 +1058,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "boto3", specifier = ">=1.35" },
-    { name = "data-design-kit", git = "https://github.com/mikewolfd/data-design-kit.git?rev=3e2127852b699a74f75c9cafb9d6430666331d48" },
+    { name = "data-design-kit", git = "https://github.com/mikewolfd/data-design-kit.git?rev=47a5b94c6e46611c11dba7ea1e2a4d87bd438259" },
     { name = "pyarrow", specifier = ">=18.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },

@@ -136,7 +136,7 @@ def test_odcs_contract_v3_types_decimal_binary_naive_timestamp_and_map(tmp_path:
 
 
 def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Path) -> None:
-    """comments ODCS schema must have 15 physical cols (omitting agency_code) while noting partition key."""
+    """comments ODCS schema declares 15 physical cols + Hive partition key `agency_code` with parity."""
     physical_cols = [
         "comment_id",
         "docket_id",
@@ -175,9 +175,16 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
 
     schema_obj = contract["schema"][0]
     prop_names = [p["name"] for p in schema_obj["properties"]]
-    assert len(prop_names) == 15
-    assert prop_names == physical_cols
-    assert "agency_code" not in prop_names
+    assert len(prop_names) == 16
+    assert prop_names == [*physical_cols, "agency_code"]
+    props_by_name = {p["name"]: p for p in schema_obj["properties"]}
+    assert props_by_name["agency_code"] == {
+        "name": "agency_code",
+        "logicalType": "string",
+        "physicalType": "string",
+        "required": True,
+        "description": "Receiving agency's short code (Hive partition column).",
+    }
     assert "agency_code" in schema_obj["description"]
     assert schema_obj["customProperties"] == [
         {
@@ -191,7 +198,19 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
         }
     ]
 
-    # Must pass both single-table and batch parity checks!
-    assert verify_parquet_schema_parity(pq_path, contract, table_name="comments")["status"] == "passed"
-    batch_res = verify_parquet_schema_parity({"comments": contract}, {"comments": raw})
-    assert batch_res["comments"]["columns"] == physical_cols
+    # Must pass both single-table and batch parity checks when Hive partition_keys are declared.
+    assert (
+        verify_parquet_schema_parity(
+            pq_path,
+            contract,
+            table_name="comments",
+            partition_keys=("agency_code",),
+        )["status"]
+        == "passed"
+    )
+    batch_res = verify_parquet_schema_parity(
+        {"comments": contract},
+        {"comments": raw},
+        partition_keys_by_table={"comments": ("agency_code",)},
+    )
+    assert batch_res["comments"]["columns"] == [*physical_cols, "agency_code"]

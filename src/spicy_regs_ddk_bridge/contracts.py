@@ -266,6 +266,23 @@ def build_odcs_contract(
             prop["description"] = col_desc.strip()
         properties.append(prop)
 
+    declared_names = {prop["name"] for prop in properties}
+    if table_spec.is_partitioned and table_spec.partition_keys:
+        for pk in table_spec.partition_keys:
+            if pk in declared_names:
+                continue
+            pk_prop: dict[str, Any] = {
+                "name": pk,
+                "logicalType": "string",
+                "physicalType": "Utf8" if use_v3 else "string",
+                "required": True,
+            }
+            pk_desc = col_docs.get(pk)
+            if isinstance(pk_desc, str) and pk_desc.strip():
+                pk_prop["description"] = pk_desc.strip()
+            properties.append(pk_prop)
+            declared_names.add(pk)
+
     schema_obj: dict[str, Any] = {
         "name": table_spec.name,
         "physicalType": "table",

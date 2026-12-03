@@ -7,8 +7,13 @@ Standalone, zero-impact sidecar repository that bridges public [`civictechdc/spi
 - **Zero-copy `live_external` by default (`--dry-run`, `--publish`):** Publishes small DDK + Iceberg JSON metadata files (`catalog.ddk.json`, `catalog.lock.json`, `catalog.report.json`, `release.manifest.json`, `current.json`) in your R2 bucket with `sourceMode: "live_external"` pointing directly at `https://data.spicy-regs.dev/...`. Downloads and mirrors **0 Parquet bytes**; upstream nightly updates appear automatically on read without re-copying `4.8 GiB` of Parquet files, while DDK's per-read HTTP `HEAD` + matching `ETag` session pins protect readers from torn reads.
 - **Strictly read-only upstream:** Reads only public `HEAD`, bounded HTTP `Range` (<= 16 MiB footer budget), and `descriptions.yaml` from `civictechdc/spicy-regs`. Never opens PRs, touches upstream buckets, or requires upstream credentials.
 - **No `comments.parquet` monolith scan:** Discovers active agencies from `comments_index.parquet` (`agency_code` column only) and probes `comments/agency/agency_code={AGENCY}/part-0.parquet` concurrently with graceful per-agency 404 warnings.
-- **Physical Hive schema parity:** `comments` Parquet files physically contain 15 columns (omitting the Hive partition key `agency_code`). ODCS `v3.2.0` contracts mirror the 15 physical Parquet columns so `ddk.publication.verify_parquet_schema_parity` passes while preserving `agency_code` partition metadata (`partition_keys=("agency_code",)`).
+- **Hive-partitioned schema parity:** `comments` Parquet files physically contain 15 columns (omitting the Hive partition key `agency_code`). ODCS `v3.2.0` contracts declare all 16 logical columns (`15` physical columns + Hive partition key `agency_code`) alongside `customProperties` (`hive_partition_keys`), passing `ddk.publication.verify_parquet_schema_parity(..., partition_keys=("agency_code",))` while enabling Iceberg `partition-specs` and DDK Viewer partition pruning (`agency_code=EPA`).
 - **Opt-in pinned snapshots (`--mirror-snapshots`):** For immutable point-in-time archival copies in your own R2 bucket, pass `--mirror-snapshots` (`sourceMode: "pinned"`). Tracks `{upstream_key: {etag, size, sha256, blake3, md5, footer_sha256, rows, snapshot_key, updated_at}}` in `snapshot-state.json`, reuses unchanged objects with zero payload transfer, and runs bounded `--retain-releases` cleanup.
+
+## Live Public Deployment
+
+- **Zero-copy R2 catalog pointer:** `https://civictechdc-data.spicygov.ai/ddk-catalogs/civictechdc-spicy-regs/current.json` (`0` Parquet bytes mirrored; `sourceMode: "live_external"` pointing directly at `https://data.spicy-regs.dev`)
+- **DDK Viewer & MCP endpoint:** `https://ddk.spicygov.ai` (`/api/catalogs`, `/api/read`, `/api/mcp`)
 
 ## Local Dry-Run Quickstart (Zero Credentials)
 
@@ -31,7 +36,7 @@ Configure these in your repository settings before running `.github/workflows/pu
 - `R2_BUCKET` (Secret): Destination Cloudflare R2 bucket name
 - `R2_ACCESS_KEY_ID` (Secret): R2 S3 API access key ID
 - `R2_SECRET_ACCESS_KEY` (Secret): R2 S3 API secret access key
-- `R2_PUBLIC_URL` (Variable or Secret): Public HTTPS origin serving your destination R2 bucket (e.g. `https://data.example.org`)
+- `R2_PUBLIC_URL` (Variable or Secret): Public HTTPS origin serving your destination R2 bucket (e.g. `https://civictechdc-data.spicygov.ai`)
 
 ## DDK Viewer `DDK_CATALOG_REGISTRATIONS` Snippet
 
@@ -42,7 +47,7 @@ Add this entry to your `ddk-viewer` Cloudflare Worker `DDK_CATALOG_REGISTRATIONS
   {
     "id": "civictechdc-spicy-regs",
     "prefix": "",
-    "publicBaseUrl": "https://your-r2-public-url.example.org",
+    "publicBaseUrl": "https://civictechdc-data.spicygov.ai",
     "pointerKey": "ddk-catalogs/civictechdc-spicy-regs/current.json",
     "navigationLabel": "Civic Tech DC — Spicy Regs"
   }

@@ -456,6 +456,21 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
             "f1-comment_id",
             "f2-comment_id",
         ]
+        assert [r["agency_code"] for r in read_comments["rows"]] == ["EPA", "EPA", "FDA", "FDA"]
+
+        epa_comments = serve_catalog_read(
+            cat_dir,
+            expected_lock_sha256=lock_sha,
+            dataset="comments",
+            filters=[{"column": "agency_code", "op": "eq", "value": "EPA"}],
+            allow_insecure_http=True,
+        )
+        assert epa_comments["telemetry"]["shardsRead"] == 1
+        assert [r["comment_id"] for r in epa_comments["rows"]] == [
+            "e1-comment_id",
+            "e2-comment_id",
+        ]
+        assert all(r["agency_code"] == "EPA" for r in epa_comments["rows"])
 
 
 def test_bridge_e2e_opt_in_mirror_snapshots_pinned(tmp_path: Path) -> None:
