@@ -257,7 +257,7 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
 
 
 def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
-    """All 32 verified relationships build for the full corpus and filter cleanly for subsets."""
+    """All verified relationships build for the full corpus and filter cleanly for subsets."""
     schemas_by_table: dict[str, pa.Schema] = {
         "dockets": pa.schema([
             ("docket_id", pa.string()), ("agency_code", pa.string()), ("rin", pa.string()),
@@ -278,16 +278,18 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         "rulemaking_lifecycles": pa.schema([("docket_id", pa.string()), ("agency_code", pa.string())]),
         "fr_docket_links": pa.schema([("docket_id", pa.string()), ("document_number", pa.string())]),
         "discovery_signals": pa.schema([("agency_code", pa.string())]),
-        "cfr_sections": pa.schema([("granule_id", pa.string()), ("package_id", pa.string())]),
+        "cfr_sections": pa.schema([("granule_id", pa.string()), ("part", pa.string()), ("title", pa.string())]),
         "congress_bills": pa.schema([("bill_id", pa.string())]),
         "unified_agenda": pa.schema([("rin", pa.string()), ("agency_code", pa.string())]),
         "oira_reviews": pa.schema([("rin", pa.string()), ("agency_code", pa.string())]),
         "oira_meetings": pa.schema([
-            ("meeting_id", pa.string()), ("rin", pa.string()), ("agency_code", pa.string()),
+            ("rin", pa.string()), ("agency_code", pa.string()), ("meeting_date", pa.string()),
+            ("requestor_organization", pa.string()), ("requestor_name", pa.string()),
         ]),
         "federal_register": pa.schema([("document_number", pa.string())]),
         "state_program_approvals": pa.schema([
             ("document_number", pa.string()), ("jurisdiction", pa.string()),
+            ("cfr_title", pa.int64()), ("cfr_part", pa.int64()),
         ]),
         "state_actions": pa.schema([("jurisdiction", pa.string()), ("action_id", pa.int64())]),
         "state_stages": pa.schema([
@@ -296,13 +298,13 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         "state_comments": pa.schema([
             ("jurisdiction", pa.string()), ("stage_id", pa.int64()), ("comment_id", pa.int64()),
         ]),
-        "sam_entities": pa.schema([("uei", pa.string())]),
-        "lobbying_filings": pa.schema([("filing_uuid", pa.string())]),
+        "sam_entities": pa.schema([("uei", pa.string()), ("legal_business_name", pa.string())]),
+        "lobbying_filings": pa.schema([("filing_uuid", pa.string()), ("client_name", pa.string())]),
         "fec_committees": pa.schema([("committee_id", pa.string())]),
         "org_committee_links": pa.schema([("organization", pa.string()), ("committee_id", pa.string())]),
         "gao_reports": pa.schema([("report_id", pa.string())]),
         "crs_reports": pa.schema([("report_id", pa.string())]),
-        "court_dockets": pa.schema([("cl_docket_id", pa.string())]),
+        "court_dockets": pa.schema([("cl_docket_id", pa.string()), ("parties_json", pa.string())]),
         "usaspending_recipients": pa.schema([("recipient_id", pa.string()), ("uei", pa.string())]),
         "fcc_proceedings": pa.schema([("name", pa.string())]),
         "fcc_filings": pa.schema([
@@ -314,8 +316,8 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         for spec in resolve_selected_tables("all")
     }
     rels = build_spicyregs_relationships(contracts)
-    assert len(rels) == len(SPICYREGS_RELATIONSHIP_SPECS) == 32
-    assert len({r["id"] for r in rels}) == 32
+    assert len(rels) == len(SPICYREGS_RELATIONSHIP_SPECS) == 35
+    assert len({r["id"] for r in rels}) == 35
     fcc_rel = next(r for r in rels if r["source"]["dataset"] == "fcc-filings")
     assert fcc_rel["match"] == "project_rule"
     assert fcc_rel["rule"]["id"] == "urn:civictechdc:spicy-regs:rule:json-array-contains"

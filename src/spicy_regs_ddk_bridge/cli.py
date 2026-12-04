@@ -40,7 +40,7 @@ from .snapshots import (
     save_snapshot_state,
     sync_snapshots,
 )
-from .tables import resolve_selected_tables
+from .tables import DERIVATIONS, READ_PRESETS, resolve_selected_tables
 from .upstream import (
     DEFAULT_UPSTREAM_BASE_URL,
     USER_AGENT,
@@ -317,8 +317,8 @@ def _build_external_tables(
                 m_md5 = None
                 m_footer = None
                 m_etag = None
-                m_size = None
-                m_rows = None
+                m_size = probe.size
+                m_rows = probe.rows
 
             member_urls.append(m_url)
             url_by_key[remote_key] = m_url
@@ -351,16 +351,24 @@ def _build_external_tables(
                 description=str((descriptions.get(spec.name) or {}).get("summary") or "") or None,
                 normalize_arrow_encodings=True,
                 check_column_order=True,
-                **_filter_supported_kwargs(
-                    ExternalTableSpec,
-                    role=spec.role,
-                    origin=spec.origin,
-                    layer=spec.layer,
-                ),
+                role=spec.role,
+                origin=spec.origin,
+                layer=spec.layer,
+                row_meaning=spec.row_meaning,
             )
         )
 
     return contracts_by_table, external_tables, member_urls, url_by_key
+
+
+def _catalog_read_options(contracts_by_table: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "derivations": [
+            edge for edge in DERIVATIONS
+            if edge["upstream"] in contracts_by_table and edge["downstream"] in contracts_by_table
+        ],
+        "read_presets": [preset for preset in READ_PRESETS if preset["dataset"] in contracts_by_table],
+    }
 
 
 def _build_spicyregs_product(
@@ -488,6 +496,7 @@ def run_dry_run(
             dataset=DEFAULT_DATASET_ID,
             product=product,
             relationships=relationships,
+            **_catalog_read_options(contracts_by_table),
             expected_pointer=exp_pointer,
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,
@@ -662,6 +671,7 @@ def run_publish(
             dataset=DEFAULT_DATASET_ID,
             product=product,
             relationships=relationships,
+            **_catalog_read_options(contracts_by_table),
             expected_pointer=exp_pointer,
             expected_prior_release_id=exp_prior,
             observed_at=observed_at,

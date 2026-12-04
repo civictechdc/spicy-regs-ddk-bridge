@@ -442,6 +442,16 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
         catalog_doc = json.loads((cat_dir / "catalog.ddk.json").read_text(encoding="utf-8"))
         assert [p["name"] for p in catalog_doc["products"]] == ["SpicyRegs"]
         ds_by_alias = {ds["alias"]: ds for ds in catalog_doc["datasets"]}
+        versions = {version["id"]: version["dataset"] for version in catalog_doc["versions"]}
+        for rep in catalog_doc["representations"]:
+            table = versions[rep["version"]].replace("-", "_")
+            observed = dry_doc["tables"][table]
+            assert (rep["rowCount"], rep["byteSize"]) == (observed["rows"], observed["byte_size"])
+        assert ds_by_alias["comments"]["rowMeaning"] == "One public comment submitted to Regulations.gov."
+        index_key = next(i for i in catalog_doc["identities"] if i["dataset"] == "comments-index")
+        assert [field["path"][0]["field"] for field in index_key["fields"]] == [
+            "agency_code", "docket_id", "year", "month",
+        ]
         assert ds_by_alias["dockets"]["role"] == "source_record"
         assert ds_by_alias["dockets"]["origin"] == "publisher"
         assert ds_by_alias["dockets"]["tags"] == ["layer:source"]
@@ -489,7 +499,8 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
             filters=[{"column": "agency_code", "op": "eq", "value": "EPA"}],
             allow_insecure_http=True,
         )
-        assert epa_comments["telemetry"]["shardsRead"] == 1
+        # DDK checks both physical schemas before skipping the FDA row groups.
+        assert epa_comments["telemetry"]["rowGroupsScanned"] == 1
         assert [r["comment_id"] for r in epa_comments["rows"]] == [
             "e1-comment_id",
             "e2-comment_id",

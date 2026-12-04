@@ -23,7 +23,7 @@ SPICYREGS_CONCEPTS: dict[str, dict[str, str]] = {
             "Federal agency short acronym used across Regulations.gov, OIRA, and Unified Agenda tables."
         ),
     },
-    "urn:ddk:regulatory:concept:fr-document-number": {
+    "urn:ddk:regulatory:concept:federal-register-document-number": {
         "conceptKind": "identifier",
         "description": (
             "Federal Register document number assigned to published agency rules "
@@ -93,10 +93,10 @@ TABLE_COLUMN_CONCEPTS: dict[tuple[str, str], str] = {
     ("oira_reviews", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
     ("oira_meetings", "agency_code"): "urn:ddk:regulatory:concept:agency-code",
     # Federal Register document_number
-    ("federal_register", "document_number"): "urn:ddk:regulatory:concept:fr-document-number",
-    ("documents", "fr_doc_num"): "urn:ddk:regulatory:concept:fr-document-number",
-    ("fr_docket_links", "document_number"): "urn:ddk:regulatory:concept:fr-document-number",
-    ("state_program_approvals", "document_number"): "urn:ddk:regulatory:concept:fr-document-number",
+    ("federal_register", "document_number"): "urn:ddk:regulatory:concept:federal-register-document-number",
+    ("documents", "fr_doc_num"): "urn:ddk:regulatory:concept:federal-register-document-number",
+    ("fr_docket_links", "document_number"): "urn:ddk:regulatory:concept:federal-register-document-number",
+    ("state_program_approvals", "document_number"): "urn:ddk:regulatory:concept:federal-register-document-number",
     # RIN
     ("dockets", "rin"): "urn:ddk:regulatory:concept:rin",
     ("unified_agenda", "rin"): "urn:ddk:regulatory:concept:rin",
@@ -256,6 +256,25 @@ SPICYREGS_RELATIONSHIP_SPECS: tuple[_RelSpec, ...] = (
         "usaspending-recipients-sam",
         "usaspending_recipients", ("uei",), "sam_entities", ("uei",),
         "many_to_one", "USAspending recipients join SAM.gov entity registrations on UEI.",
+    ),
+    _RelSpec(
+        "state-program-approvals-cfr-part",
+        "state_program_approvals", ("cfr_title", "cfr_part"), "cfr_sections", ("title", "part"),
+        "many_to_many", "Sections across all CFR editions in the title and part cited by the state program action.",
+        match="project_rule", rule_id="urn:civictechdc:spicy-regs:rule:decimal-title-part-match",
+    ),
+    _RelSpec(
+        "lobbying-client-commenter", "lobbying_filings", ("client_name",),
+        "org_committee_links", ("organization",), "many_to_many",
+        "The lobbying client and commenting organization filed under the same name. "
+        "Exact name match only; not a verified identity link.",
+    ),
+    _RelSpec(
+        "court-party-sam-name", "court_dockets", ("parties_json",),
+        "sam_entities", ("legal_business_name",), "many_to_many",
+        "A named court party matches the registered legal name of a federal entity. "
+        "Exact name match only; not a verified identity link.",
+        match="project_rule", rule_id="urn:civictechdc:spicy-regs:rule:json-array-contains",
     ),
     # FCC filings JSON proceeding names -> proceedings (1)
     _RelSpec(
@@ -621,6 +640,12 @@ def build_odcs_contract(
                 pk_prop["customProperties"] = pk_concept_props
             properties.append(pk_prop)
             declared_names.add(pk)
+
+    # A partial upstream schema cannot support a partial composite key.
+    if set(table_spec.primary_key) <= declared_names:
+        by_name = {prop["name"]: prop for prop in properties}
+        for position, name in enumerate(table_spec.primary_key, start=1):
+            by_name[name].update(primaryKey=True, primaryKeyPosition=position)
 
     schema_obj: dict[str, Any] = {
         "name": table_spec.name,
