@@ -46,11 +46,35 @@ SPICYREGS_CONCEPTS: dict[str, dict[str, str]] = {
         "conceptKind": "identifier",
         "description": "Federal Election Commission committee identifier (e.g. C00000935).",
     },
+    "urn:ddk:fec:concept:candidate-id": {
+        "conceptKind": "identifier",
+        "description": "Federal Election Commission candidate identifier (e.g. P80001571).",
+    },
     "urn:ddk:entity:concept:uei": {
         "conceptKind": "identifier",
         "description": (
             "Unique Entity Identifier (SAM.gov / USAspending) for registered federal awardees."
         ),
+    },
+    "urn:ddk:entity:concept:ein": {
+        "conceptKind": "identifier",
+        "description": "IRS Employer Identification Number (multiple-multiplicity attribute, never a sole merge key).",
+    },
+    "urn:ddk:corporate:concept:sec-cik": {
+        "conceptKind": "identifier",
+        "description": "SEC EDGAR 10-digit Central Index Key identifying a reporting issuer or owner.",
+    },
+    "urn:ddk:lobbying:concept:lda-registrant-id": {
+        "conceptKind": "identifier",
+        "description": "Senate Lobbying Disclosure Act registrant firm or organization identifier.",
+    },
+    "urn:ddk:lobbying:concept:lda-client-id": {
+        "conceptKind": "identifier",
+        "description": "Senate Lobbying Disclosure Act client organization identifier.",
+    },
+    "urn:ddk:lobbying:concept:lda-lobbyist-id": {
+        "conceptKind": "identifier",
+        "description": "Senate Lobbying Disclosure Act registered individual lobbyist identifier.",
     },
     "urn:ddk:gpo:concept:package-id": {
         "conceptKind": "identifier",
@@ -110,9 +134,13 @@ TABLE_COLUMN_CONCEPTS: dict[tuple[str, str], str] = {
     # FEC committee_id
     ("fec_committees", "committee_id"): "urn:ddk:fec:concept:committee-id",
     ("org_committee_links", "committee_id"): "urn:ddk:fec:concept:committee-id",
-    # SAM / USAspending UEI
+    # SAM / USAspending UEI & entity identifiers
     ("sam_entities", "uei"): "urn:ddk:entity:concept:uei",
     ("usaspending_recipients", "uei"): "urn:ddk:entity:concept:uei",
+    ("lobbying_filings", "registrant_id"): "urn:ddk:lobbying:concept:lda-registrant-id",
+    ("lobbying_filings", "client_id"): "urn:ddk:lobbying:concept:lda-client-id",
+    ("lobbying_filings", "lobbyist_id"): "urn:ddk:lobbying:concept:lda-lobbyist-id",
+    ("fec_committees", "candidate_id"): "urn:ddk:fec:concept:candidate-id",
     # Standalone cross-stack identifiers
     ("cfr_sections", "package_id"): "urn:ddk:gpo:concept:package-id",
     ("congress_bills", "bill_id"): "urn:ddk:legislative:concept:bill-id",

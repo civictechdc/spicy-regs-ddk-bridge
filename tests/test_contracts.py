@@ -331,3 +331,46 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         "documents-agency",
     ]
 
+
+def test_refspec_spicyentities_concept_annotations() -> None:
+    """New RefSpec/SpicyEntities entity key columns receive canonical DDK concepts."""
+    lobbying_contract = build_odcs_contract(
+        TABLES_BY_NAME["lobbying_filings"],
+        pa.schema([
+            ("filing_uuid", pa.string()),
+            ("registrant_id", pa.string()),
+            ("client_id", pa.string()),
+            ("lobbyist_id", pa.string()),
+        ]),
+    )
+    assert validate_document(lobbying_contract, "dataset") == []
+    lobbying_concepts = {
+        prop["name"]: next(
+            (cp["value"] for cp in prop.get("customProperties", ()) if cp.get("property") == "concept"),
+            None,
+        )
+        for prop in lobbying_contract["schema"][0]["properties"]
+    }
+    assert lobbying_concepts["registrant_id"] == "urn:ddk:lobbying:concept:lda-registrant-id"
+    assert lobbying_concepts["client_id"] == "urn:ddk:lobbying:concept:lda-client-id"
+    assert lobbying_concepts["lobbyist_id"] == "urn:ddk:lobbying:concept:lda-lobbyist-id"
+
+    fec_contract = build_odcs_contract(
+        TABLES_BY_NAME["fec_committees"],
+        pa.schema([
+            ("committee_id", pa.string()),
+            ("candidate_id", pa.string()),
+        ]),
+    )
+    assert validate_document(fec_contract, "dataset") == []
+    fec_concepts = {
+        prop["name"]: next(
+            (cp["value"] for cp in prop.get("customProperties", ()) if cp.get("property") == "concept"),
+            None,
+        )
+        for prop in fec_contract["schema"][0]["properties"]
+    }
+    assert fec_concepts["committee_id"] == "urn:ddk:fec:concept:committee-id"
+    assert fec_concepts["candidate_id"] == "urn:ddk:fec:concept:candidate-id"
+
+
