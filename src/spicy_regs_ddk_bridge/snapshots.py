@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import dataclass
@@ -42,7 +42,55 @@ class SyncedSnapshot:
     etag: str | None
     updated_at: str
     reused: bool
-    copy_mode: str  # "reused", "stream-upload", "same-bucket-copy"
+    copy_mode: str  # "reused" or "stream-upload"
+
+
+class SnapshotPublicationStore:
+    """Bind DDK's storage reads and pointer write to the snapshots verified by this run."""
+
+    def __init__(
+        self, store: Any, snapshots: Sequence[SyncedSnapshot], *,
+        pointer_key: str, public_head: Callable[[str], Mapping[str, Any]], max_workers: int,
+    ) -> None:
+        self._store = store
+        self._snapshots = {s.snapshot_key: s for s in snapshots}
+        self._pointer_key = pointer_key
+        self._public_head = public_head
+        self.thread_safe = getattr(store, "thread_safe", False)
+        self._workers = max_workers if self.thread_safe else 1
+
+    def _check_head(self, key: str, head: Mapping[str, Any]) -> None:
+        item = self._snapshots[key]
+        require_strong_etag(head.get("etag"), key, item.snapshot_etag)
+        if head.get("size") != item.size:
+            raise CatalogError("CATALOG-REMOTE-INTEGRITY", f"Snapshot size mismatch for {key!r}")
+
+    def head_object(self, key: str) -> Mapping[str, Any]:
+        head = self._store.head_object(key)
+        if key in self._snapshots:
+            self._check_head(key, head)
+        return head
+
+    def get_bytes(self, key: str, *, if_match: str | None = None, **kwargs: Any) -> bytes:
+        if item := self._snapshots.get(key):
+            if_match = require_strong_etag(item.snapshot_etag, key, if_match)
+        return self._store.get_bytes(key, if_match=if_match, **kwargs)
+
+    def check_versions(self) -> None:
+        """Recheck public and origin tags after DDK's public schema reads."""
+        def check(key: str) -> None:
+            self._check_head(key, self._public_head(key))
+            self.head_object(key)
+
+        with ThreadPoolExecutor(max_workers=self._workers) as pool:
+            list(pool.map(check, self._snapshots))
+
+    def put_bytes(self, key: str, data: bytes, **kwargs: Any) -> dict[str, Any]:
+        if key == self._pointer_key:
+            # DDK writes the pointer after staging. Its CAS applies only to the
+            # pointer, so snapshot keys must stay immutable across writers.
+            self.check_versions()
+        return self._store.put_bytes(key, data, **kwargs)
 
 
 def _utc_now_iso() -> str:
@@ -71,7 +119,8 @@ def load_snapshot_state(store: Any, state_key: str) -> tuple[dict[str, Any], str
     """Read `snapshot-state.json` from R2 (returning empty state + None ETag when absent)."""
     try:
         head = store.head_object(state_key)
-        raw = store.get_bytes(state_key)
+        etag = require_strong_etag(head.get("etag"), state_key)
+        raw = store.get_bytes(state_key, if_match=etag)
     except CatalogError as exc:
         if exc.code == "CATALOG-OBJECT-MISSING":
             return empty_snapshot_state(), None
@@ -82,7 +131,7 @@ def load_snapshot_state(store: Any, state_key: str) -> tuple[dict[str, Any], str
     doc.setdefault("schema_version", SNAPSHOT_STATE_SCHEMA_VERSION)
     doc.setdefault("objects", {})
     doc.setdefault("releases", [])
-    return doc, head.get("etag")
+    return doc, etag
 
 
 def save_snapshot_state(
@@ -194,34 +243,23 @@ def _entry_checksum(entry: Mapping[str, Any]) -> str:
     return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def _store_snapshot(
-    store: Any, key: str, path: Path, probe: UpstreamProbe, same_bucket: bool
-) -> tuple[str, Mapping[str, Any]]:
+def _store_snapshot(store: Any, key: str, path: Path) -> tuple[str, Mapping[str, Any]]:
     existing = _head_if_present(store, key)
     if existing is not None:
         return "reused", existing
 
-    metadata = {
-        "content_type": PARQUET_CONTENT_TYPE,
-        "cache_control": "public, max-age=31536000, immutable",
-    }
     try:
-        # Never issue an unconditional copy from a mutable key after hashing it.
-        if same_bucket and getattr(store, "supports_conditional_copy", False):
-            try:
-                store.copy_object(
-                    probe.upstream_key, key, source_if_match=probe.etag, if_none_match=True, **metadata
-                )
-            except CatalogError as exc:
-                if exc.code != "CATALOG-COPY-UNSUPPORTED":
-                    raise
-            else:
-                return "same-bucket-copy", store.head_object(key)
-        store.put_file(key, path, if_none_match=True, **metadata)
+        # R2 CopyObject needs a provider-specific destination condition. Upload the
+        # bytes we hashed, even for same-bucket sources, using a create-only PUT.
+        store.put_file(
+            key, path, if_none_match=True,
+            content_type=PARQUET_CONTENT_TYPE,
+            cache_control="public, max-age=31536000, immutable",
+        )
     except CatalogError as exc:
         if exc.code != "CATALOG-REMOTE-CONFLICT":
             raise
-        # A conditional copy can fail on either source or destination.
+        # Verify the winner using the same digest check as a successful upload.
         winner = _head_if_present(store, key)
         if winner is None:
             raise
@@ -294,7 +332,7 @@ def _sync_one_probe(
                 f"Downloaded {probe.upstream_key!r} metadata changed. Reinspect before retrying.",
             )
         dest_key = snapshot_key_for_probe(snapshot_prefix, probe, sha_hex)
-        copy_mode, head = _store_snapshot(store, dest_key, tmp_path, probe, src is not None)
+        copy_mode, head = _store_snapshot(store, dest_key, tmp_path)
         snapshot_etag = _verify_snapshot(store, dest_key, head, byte_len, sha_hex)
         return SyncedSnapshot(
             probe=probe,

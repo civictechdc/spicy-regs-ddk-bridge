@@ -8,14 +8,18 @@ import socketserver
 import threading
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
+import boto3
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
+from botocore.stub import ANY, Stubber
 from ddk.catalog_access import CatalogError
 
+from spicy_regs_ddk_bridge import r2_store
 from spicy_regs_ddk_bridge.r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from spicy_regs_ddk_bridge.snapshots import (
     empty_snapshot_state,
@@ -51,7 +55,7 @@ class _FakeS3Body:
 
 
 class _FakeBoto3S3Client:
-    """Thread-safe fake boto3 S3 client simulating R2 CAS headers, copy_object, and pagination."""
+    """Thread-safe fake boto3 S3 client simulating R2 CAS headers and pagination."""
 
     def __init__(self, shared_state: dict[str, Any]) -> None:
         self._state = shared_state
@@ -134,38 +138,6 @@ class _FakeBoto3S3Client:
             self._state["puts"].append(Key)
             return {"ETag": etag}
 
-    def copy_object(
-        self,
-        *,
-        Bucket: str,
-        Key: str,
-        CopySource: dict[str, str],
-        CopySourceIfMatch: str | None = None,
-        IfNoneMatch: str | None = None,
-        MetadataDirective: str | None = None,
-        ContentType: str | None = None,
-        CacheControl: str | None = None,
-    ) -> dict[str, Any]:
-        src_bkt = CopySource["Bucket"]
-        src_key = CopySource["Key"]
-        with self._lock():
-            src = self._objects().get((src_bkt, src_key))
-            if src is None:
-                raise self._err("NoSuchKey", 404, f"Copy source missing: {src_key}")
-            if CopySourceIfMatch is not None and src["etag"] != CopySourceIfMatch:
-                raise self._err("PreconditionFailed", 412, "Source changed")
-            if IfNoneMatch == "*" and (Bucket, Key) in self._objects():
-                raise self._err("PreconditionFailed", 412, "Already exists")
-            self._objects()[(Bucket, Key)] = {
-                "data": src["data"],
-                "etag": src["etag"],
-                "content_type": ContentType or src["content_type"],
-                "cache_control": CacheControl or src.get("cache_control"),
-                "last_modified": datetime.now(timezone.utc),
-            }
-            self._state["copies"].append((src_key, Key))
-            return {"CopyObjectResult": {"ETag": src["etag"]}}
-
     def list_objects_v2(
         self,
         *,
@@ -216,7 +188,6 @@ def _make_fake_r2_store(bucket: str = "test-bkt") -> tuple[R2ObjectStore, dict[s
         "lock": threading.Lock(),
         "puts": [],
         "gets": [],
-        "copies": [],
         "deletes": [],
     }
     store = R2ObjectStore(bucket=bucket, client_factory=lambda: _FakeBoto3S3Client(shared))
@@ -422,9 +393,9 @@ def test_etag_incremental_sync_and_same_bucket_copy() -> None:
         assert synced3[1].reused is True
         assert synced3[1].snapshot_key == snap_s1
 
-        # 4. Same-bucket copy uses server-side copy_object without HTTP GET
+        # 4. Same-bucket mode reads via R2 and uploads those bytes without a full HTTP GET.
         srv.get_paths.clear()
-        shared["copies"].clear()
+        shared["gets"].clear()
         store.put_bytes("dockets.parquet", dockets_v2)
         head_r2 = store.head_object("dockets.parquet")
         probe_sb = UpstreamProbe(
@@ -448,8 +419,13 @@ def test_etag_incremental_sync_and_same_bucket_copy() -> None:
             max_workers=2,
         )
         assert srv.get_paths == []
-        assert synced_sb[0].copy_mode == "same-bucket-copy"
-        assert len(shared["copies"]) == 1
+        snapshot = synced_sb[0]
+        assert snapshot.copy_mode == "stream-upload"
+        assert shared["gets"] == [
+            ("dockets.parquet", head_r2["etag"]),
+            (snapshot.snapshot_key, snapshot.snapshot_etag),
+        ]
+        assert shared["puts"][-1] == snapshot.snapshot_key
 
 
 def _versions() -> tuple[bytes, bytes]:
@@ -554,19 +530,22 @@ def test_http_adapter_checks_the_requested_version_on_ranges_and_full_reads() ->
         assert server.conditions == ['"A"', '"A"']
 
 
-def test_same_bucket_uploads_verified_bytes_if_copy_conditions_unsupported(
+def test_same_bucket_uploads_verified_bytes_even_if_source_changes_after_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     first, second = _versions()
     store, shared = _make_fake_r2_store()
     tag = store.put_bytes("test.parquet", first)["etag"]
 
-    def unsupported(client: _FakeBoto3S3Client, **kwargs: Any) -> None:
-        assert kwargs["CopySourceIfMatch"] == tag and kwargs["IfNoneMatch"] == "*"
-        store.put_bytes("test.parquet", second)
-        raise client._err("NotImplemented", 501, "Unsupported header")
+    put = store.put_file
 
-    monkeypatch.setattr(_FakeBoto3S3Client, "copy_object", unsupported)
+    def swap(key, path, **kwargs):
+        assert kwargs["if_none_match"] is True
+        assert shared["gets"] == [("test.parquet", tag)]
+        store.put_bytes("test.parquet", second)
+        return put(key, path, **kwargs)
+
+    monkeypatch.setattr(store, "put_file", swap)
     with _SimpleHttpFixtureServer() as server:
         server.files["test.parquet"] = (first, tag)
         items, _ = sync_snapshots(
@@ -576,21 +555,24 @@ def test_same_bucket_uploads_verified_bytes_if_copy_conditions_unsupported(
         assert items[0].copy_mode == "stream-upload"
         assert store.get_bytes(items[0].snapshot_key) == first
         assert store.get_bytes("test.parquet") == second
-        assert not shared["copies"] and not server.get_paths
+        assert not server.get_paths
 
 
-def test_same_bucket_rejects_ignored_get_condition(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ignore_condition", [False, True])
+def test_same_bucket_rejects_changed_source(ignore_condition: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     first, second = _versions()
     store, shared = _make_fake_r2_store()
     tag = store.put_bytes("test.parquet", first)["etag"]
     original = _FakeBoto3S3Client.get_object
 
-    def ignore(client: _FakeBoto3S3Client, **kwargs: Any) -> dict[str, Any]:
-        assert kwargs.pop("IfMatch") == tag
+    def swap(client: _FakeBoto3S3Client, **kwargs: Any) -> dict[str, Any]:
+        assert kwargs["IfMatch"] == tag
+        if ignore_condition:
+            del kwargs["IfMatch"]
         store.put_bytes("test.parquet", second)
         return original(client, **kwargs)
 
-    monkeypatch.setattr(_FakeBoto3S3Client, "get_object", ignore)
+    monkeypatch.setattr(_FakeBoto3S3Client, "get_object", swap)
     with _SimpleHttpFixtureServer() as server:
         server.files["test.parquet"] = (first, tag)
         with pytest.raises(CatalogError, match="ETag"):
@@ -598,30 +580,74 @@ def test_same_bucket_rejects_ignored_get_condition(monkeypatch: pytest.MonkeyPat
                 [_inspect(server)], store=store, state=empty_snapshot_state(), snapshot_prefix="snap",
                 same_bucket_copy=True,
             )
-        assert not shared["copies"] and set(shared["puts"]) == {"test.parquet"}
+        assert set(shared["puts"]) == {"test.parquet"}
 
 
-def test_same_bucket_source_must_still_match_at_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_same_bucket_never_overwrites_competing_winner(monkeypatch: pytest.MonkeyPatch) -> None:
     first, second = _versions()
     store, shared = _make_fake_r2_store()
     tag = store.put_bytes("test.parquet", first)["etag"]
     with _SimpleHttpFixtureServer() as server:
         server.files["test.parquet"] = (first, tag)
         probe = _inspect(server)
-        original = _FakeBoto3S3Client.copy_object
+        destination = snapshot_key_for_probe("snap", probe, sha256(first).hexdigest())
+        original = store.put_file
 
-        def swap(client: _FakeBoto3S3Client, **kwargs: Any) -> dict[str, Any]:
-            store.put_bytes("test.parquet", second)
-            return original(client, **kwargs)
+        def race(key, path, **kwargs):
+            assert key == destination
+            store.put_bytes(key, second, if_none_match=True)
+            return original(key, path, **kwargs)
 
-        monkeypatch.setattr(_FakeBoto3S3Client, "copy_object", swap)
-        with pytest.raises(CatalogError, match="(?i)reinspect"):
+        monkeypatch.setattr(store, "put_file", race)
+        with pytest.raises(CatalogError, match="SHA-256"):
             sync_snapshots(
                 [probe], store=store, state=empty_snapshot_state(), snapshot_prefix="snap",
                 same_bucket_copy=True,
             )
-        assert shared["gets"] == [("test.parquet", tag)]
-        assert not shared["copies"] and not server.get_paths
+        assert shared["puts"] == ["test.parquet", destination]
+        assert store.get_bytes(destination) == second
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_multipart_conditions_apply_at_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool
+) -> None:
+    client = boto3.client(
+        "s3", region_name="auto", aws_access_key_id="test", aws_secret_access_key="test",
+        endpoint_url="http://127.0.0.1:1",
+    )
+    store = R2ObjectStore(bucket="test", client_factory=lambda: client)
+    path = tmp_path / "large"
+    with path.open("wb") as fh:
+        fh.truncate((16 << 20) + 1)
+    monkeypatch.setattr(r2_store, "_SINGLE_PUT_LIMIT_BYTES", 1)
+    target = {"Bucket": "test", "Key": "large"}
+    upload = {**target, "UploadId": "pending"}
+    with Stubber(client) as stub:
+        stub.add_response(
+            "create_multipart_upload", {"UploadId": "pending"},
+            {**target, "ContentType": "application/octet-stream", "CacheControl": "immutable"},
+        )
+        parts = []
+        for number in [1, 2]:
+            part = {"ETag": f'"part-{number}"'}
+            stub.add_response("upload_part", part, {**upload, "PartNumber": number, "Body": ANY})
+            parts.append({**part, "PartNumber": number})
+        complete = {**upload, "MultipartUpload": {"Parts": parts}, "IfNoneMatch": "*"}
+        if conflict:
+            stub.add_client_error(
+                "complete_multipart_upload", "PreconditionFailed", http_status_code=412,
+                expected_params=complete,
+            )
+            stub.add_response("abort_multipart_upload", {}, upload)
+            with pytest.raises(CatalogError) as exc:
+                store.put_file("large", path, if_none_match=True, cache_control="immutable")
+            assert exc.value.code == "CATALOG-REMOTE-CONFLICT"
+        else:
+            stub.add_response("complete_multipart_upload", {"ETag": '"done-2"'}, complete)
+            result = store.put_file("large", path, if_none_match=True, cache_control="immutable")
+            assert result == {"key": "large", "bytes": path.stat().st_size, "etag": '"done-2"'}
+        stub.assert_no_pending_responses()
 
 
 @pytest.mark.parametrize("when", ["existing", "conflict", "uploaded", "warm"])

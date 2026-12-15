@@ -13,14 +13,16 @@ from urllib.parse import urljoin
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError, ParamValidationError
+from botocore.exceptions import ClientError
 from ddk.catalog_access import CatalogError
 from ddk.publication import _validate_external_http_url
+from s3transfer.utils import ChunksizeAdjuster, ReadFileChunk
 
 from .upstream import USER_AGENT, HttpRangeParquetReader, require_strong_etag, response_etag
 from .upstream import head_object as _http_head_object
 
-_SINGLE_PUT_LIMIT_BYTES = 5 << 30  # 5 GiB single-object PUT cap on S3/R2
+# R2's single-request limit is 5 GiB less 5 MiB. See developers.cloudflare.com/r2/platform/limits/
+_SINGLE_PUT_LIMIT_BYTES = (5 << 30) - (5 << 20)
 
 
 def _s3_error_code(exc: ClientError) -> str:
@@ -46,7 +48,6 @@ class R2ObjectStore:
     """Thread-safe Cloudflare R2 / S3 object store implementing DDK ObjectStoragePort + snapshot ops."""
 
     thread_safe = True
-    supports_conditional_copy = True
 
     def __init__(
         self,
@@ -276,73 +277,45 @@ class R2ObjectStore:
                 )
             res["bytes"] = size
             return res
-        clean = key.lstrip("/")
-        if if_none_match or if_match is not None:
-            # upload_file cannot pass preconditions to CompleteMultipartUpload. A HEAD check
-            # followed by an unconditional upload could overwrite another writer's snapshot.
-            raise CatalogError(
-                "CATALOG-STORAGE-IO", f"Conditional multipart upload is unavailable for {clean!r}"
-            )
-        extra_args: dict[str, Any] = {"ContentType": content_type}
-        if cache_control is not None:
-            extra_args["CacheControl"] = cache_control
-        self._client().upload_file(str(path), self.bucket, clean, ExtraArgs=extra_args)
-        head = self.head_object(clean)
-        return {"key": clean, "etag": head.get("etag"), "bytes": size}
 
-    def copy_object(
-        self,
-        source_key: str,
-        dest_key: str,
-        *,
-        source_bucket: str | None = None,
-        source_if_match: str | None = None,
-        if_none_match: bool = False,
-        content_type: str | None = None,
-        cache_control: str | None = None,
-    ) -> dict[str, Any]:
-        src_bkt = (source_bucket or self.bucket).strip()
-        src_clean = source_key.lstrip("/")
-        dst_clean = dest_key.lstrip("/")
-        kwargs: dict[str, Any] = {
-            "Bucket": self.bucket,
-            "Key": dst_clean,
-            "CopySource": {"Bucket": src_bkt, "Key": src_clean},
-        }
-        if source_if_match is not None:
-            kwargs["CopySourceIfMatch"] = require_strong_etag(source_if_match, src_clean)
+        # The managed upload_file helper cannot pass preconditions to completion.
+        clean = key.lstrip("/")
+        client = self._client()
+        target = {"Bucket": self.bucket, "Key": clean}
+        metadata = {"ContentType": content_type}
+        if cache_control is not None:
+            metadata["CacheControl"] = cache_control
+        conditions = {}
+        if if_match is not None:
+            conditions["IfMatch"] = if_match
         if if_none_match:
-            kwargs["IfNoneMatch"] = "*"
-        if content_type is not None or cache_control is not None:
-            kwargs["MetadataDirective"] = "REPLACE"
-            if content_type is not None:
-                kwargs["ContentType"] = content_type
-            if cache_control is not None:
-                kwargs["CacheControl"] = cache_control
+            conditions["IfNoneMatch"] = "*"
+        part_size = ChunksizeAdjuster().adjust_chunksize(16 << 20, size)
         try:
-            resp = self._client().copy_object(**kwargs)
-        except ParamValidationError as exc:
-            # Older botocore models lack destination conditions on CopyObject.
-            raise CatalogError("CATALOG-COPY-UNSUPPORTED", str(exc)) from exc
+            created = client.create_multipart_upload(**target, **metadata)
+            upload = {**target, "UploadId": created["UploadId"]}
+            try:
+                parts = []
+                for number, offset in enumerate(range(0, size, part_size), 1):
+                    with ReadFileChunk.from_filename(path, offset, part_size) as body:
+                        part = client.upload_part(**upload, PartNumber=number, Body=body)
+                    parts.append({"PartNumber": number, "ETag": part["ETag"]})
+                result = client.complete_multipart_upload(
+                    **upload, MultipartUpload={"Parts": parts}, **conditions
+                )
+            except BaseException as exc:
+                try:
+                    client.abort_multipart_upload(**upload)
+                except Exception as cleanup:
+                    exc.add_note(f"Multipart abort also failed for {clean!r}: {cleanup}")
+                raise
         except ClientError as exc:
-            if _s3_error_code(exc) in {"NotImplemented", "UnsupportedHeader", "InvalidRequest"}:
-                raise CatalogError("CATALOG-COPY-UNSUPPORTED", str(exc)) from exc
             if _is_precondition_error(exc):
                 raise CatalogError(
-                    "CATALOG-REMOTE-CONFLICT",
-                    f"Copy condition failed for {src_clean!r}. Reinspect before retrying.",
+                    "CATALOG-REMOTE-CONFLICT", f"R2 multipart precondition failed for {clean!r}"
                 ) from exc
-            if _is_missing_error(exc):
-                raise CatalogError("CATALOG-OBJECT-MISSING", f"Copy source {src_clean!r} not found") from exc
-            raise CatalogError(
-                "CATALOG-STORAGE-IO",
-                f"R2 copy_object {src_clean!r} -> {dst_clean!r} failed: {exc}",
-            ) from exc
-        copy_res = resp.get("CopyObjectResult") or {}
-        return {
-            "key": dst_clean,
-            "etag": copy_res.get("ETag"),
-        }
+            raise CatalogError("CATALOG-STORAGE-IO", f"R2 multipart upload {clean!r} failed: {exc}") from exc
+        return {"key": clean, "etag": result.get("ETag"), "bytes": size}
 
     def list_objects(self, prefix: str = "") -> list[dict[str, Any]]:
         clean_prefix = prefix.lstrip("/")

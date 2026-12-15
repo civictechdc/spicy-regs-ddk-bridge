@@ -16,8 +16,9 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from botocore.exceptions import ClientError
-from ddk.catalog_access import serve_catalog_read
+from ddk.catalog_access import CatalogError, serve_catalog_read
 from ddk.documents import validate_document
 
 from spicy_regs_ddk_bridge.cli import run_dry_run, run_publish, run_verify_live
@@ -631,3 +632,169 @@ def test_bridge_e2e_opt_in_mirror_snapshots_pinned(tmp_path: Path) -> None:
         assert live_ver["tables_count"] == 5
         assert live_ver["verified_members_count"] == 6
         assert [p for p in srv.r2_full_gets if p.endswith(".parquet")] == []
+
+
+_PREFIX = "ddk-catalogs/oira-canary"
+_POINTER = f"{_PREFIX}/current.json"
+_STATE = f"{_PREFIX}/snapshot-state.json"
+_SOURCE = "oira_meetings.parquet"
+
+
+def _meetings(value: int) -> bytes:
+    buf = io.BytesIO()
+    table = pa.table({
+        "rin": ["A", "B", "C"],
+        "meeting_date": ["1"] * 3,
+        "requestor_organization": ["Foo"] * 3,
+        "requestor_name": ["One"] * 3,
+        "value": [1, value, 9],
+    })
+    pq.write_table(table, buf, compression="NONE", use_dictionary=False)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def mirror(tmp_path: Path):
+    descriptions = tmp_path / "descriptions.yaml"
+    descriptions.write_text("tables: {}")
+    with _MockR2AndUpstreamServer() as srv:
+        srv.upstream_files[_SOURCE] = (_meetings(2), '"A"')
+        store = srv.make_store()
+
+        def publish():
+            return run_publish(
+                tables="oira_meetings",
+                mirror_snapshots=True,
+                owned_prefix=_PREFIX,
+                pointer_key=_POINTER,
+                descriptions_path=descriptions,
+                upstream_base_url=srv.upstream_base_url,
+                public_base_url=srv.r2_public_url,
+                allow_insecure_http=True,
+                store=store,
+            )
+
+        yield srv, store, publish
+
+
+@pytest.mark.parametrize("when", ["verification", "range", "staging", "public"])
+def test_snapshot_swap_refuses_pointer_and_state(mirror, monkeypatch: pytest.MonkeyPatch, when: str):
+    srv, store, publish = mirror
+    if when == "staging":
+        srv.upstream_files[_SOURCE] = (_meetings(3), '"prior"')
+        publish()
+        srv.upstream_files[_SOURCE] = (_meetings(2), '"A"')
+    before = {key: srv.r2_objects.get((srv.bucket, key)) for key in (_POINTER, _STATE)}
+    first, second = srv.upstream_files[_SOURCE][0], _meetings(7)
+    tail = int.from_bytes(first[-8:-4], "little") + 8
+    assert first != second and len(first) == len(second) and first[-tail:] == second[-tail:]
+    snapshot = f"{_PREFIX}/snapshots/oira_meetings/{sha256(first).hexdigest()}.parquet"
+    put = store.put_bytes
+    read = store.read_object
+
+    def swap():
+        put(snapshot, second, content_type="application/vnd.apache.parquet")
+
+    def after_read(key, **kwargs):
+        if when == "range" and key == snapshot and kwargs.get("byte_range"):
+            assert kwargs["if_match"] == store.head_object(key)["etag"]
+            swap()
+        body = read(key, **kwargs)
+        if when == "verification" and key == snapshot and kwargs["stream"]:
+            close = body.close
+
+            def swap_after_close():
+                close()
+                swap()
+
+            body.close = swap_after_close
+        return body
+
+    def after_staging(key, data, **kwargs):
+        result = put(key, data, **kwargs)
+        if key.endswith("release.manifest.json"):
+            swap()
+        return result
+
+    def stale_public(request, path):
+        if path == f"/r2/{snapshot}":
+            return second, '"stale"', "application/vnd.apache.parquet"
+        return lookup(request, path)
+
+    if when == "staging":
+        monkeypatch.setattr(store, "put_bytes", after_staging)
+    elif when == "public":
+        handler = srv._srv.RequestHandlerClass
+        lookup = handler._lookup
+        monkeypatch.setattr(handler, "_lookup", stale_public)
+    else:
+        monkeypatch.setattr(store, "read_object", after_read)
+    with pytest.raises(CatalogError, match="ETag"):
+        publish()
+    assert store.get_bytes(snapshot) == (first if when == "public" else second)
+    for key, original in before.items():
+        assert srv.r2_objects.get((srv.bucket, key)) == original
+
+
+@pytest.mark.parametrize("change", ["legacy", "digest", "source_tag", "snapshot_tag"])
+def test_already_published_repairs_state_once(mirror, monkeypatch: pytest.MonkeyPatch, change: str):
+    srv, store, publish = mirror
+    original = publish()
+    state = json.loads(store.get_bytes(_STATE))
+    entry = state["objects"][_SOURCE]
+    snapshot = entry["snapshot_key"]
+    state["releases"].insert(0, {"release_id": "previous", "snapshot_keys": ["keep"]})
+    if change == "legacy":
+        del entry["snapshot_etag"], entry["verified_entry_sha256"]
+    elif change == "digest":
+        entry["sha256"] = "0" * 64
+    elif change == "source_tag":
+        srv.upstream_files[_SOURCE] = (srv.upstream_files[_SOURCE][0], '"B"')
+    else:
+        srv.r2_objects[srv.bucket, snapshot]["etag"] = '"new-destination-tag"'
+    prior = store.put_bytes(_STATE, json.dumps(state).encode())["etag"]
+    writes = []
+    put = store.put_object
+
+    def track(key, *args, **kwargs):
+        writes.append((key, kwargs.get("if_match")))
+        return put(key, *args, **kwargs)
+
+    monkeypatch.setattr(store, "put_object", track)
+    repaired = publish()
+    assert repaired["status"] == "already_published" and repaired["release_id"] == original["release_id"]
+    assert writes == [(_STATE, prior)]
+    saved = json.loads(store.get_bytes(_STATE))
+    assert saved["releases"] == state["releases"]
+    current = saved["objects"][_SOURCE]
+    assert current["snapshot_etag"] == store.head_object(snapshot)["etag"]
+    assert current["etag"] == srv.upstream_files[_SOURCE][1]
+    assert current["sha256"] == sha256(srv.upstream_files[_SOURCE][0]).hexdigest()
+    assert current["verified_entry_sha256"]
+    srv.upstream_full_gets.clear()
+    writes.clear()
+    assert publish()["snapshots_reused"] == 1
+    assert not srv.upstream_full_gets and not writes
+
+
+def test_already_published_repair_respects_competing_state(mirror, monkeypatch: pytest.MonkeyPatch):
+    srv, store, publish = mirror
+    publish()
+    pointer = store.get_bytes(_POINTER)
+    state = json.loads(store.get_bytes(_STATE))
+    del state["objects"][_SOURCE]["verified_entry_sha256"]
+    store.put_bytes(_STATE, json.dumps(state).encode())
+    winner = json.dumps({**state, "updated_at": "newer"}).encode()
+    put = store.put_bytes
+
+    def race(key, data, **kwargs):
+        if key == _STATE:
+            put(_STATE, winner)
+        return put(key, data, **kwargs)
+
+    monkeypatch.setattr(store, "put_bytes", race)
+    with pytest.raises(CatalogError) as exc:
+        publish()
+    assert exc.value.code == "CATALOG-REMOTE-CONFLICT"
+    assert store.get_bytes(_STATE) == winner
+    assert store.get_bytes(_POINTER) == pointer
