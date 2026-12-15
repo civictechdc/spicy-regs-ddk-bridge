@@ -13,11 +13,11 @@ from urllib.parse import urljoin
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 from ddk.catalog_access import CatalogError
 from ddk.publication import _validate_external_http_url
 
-from .upstream import USER_AGENT, HttpRangeParquetReader
+from .upstream import USER_AGENT, HttpRangeParquetReader, require_strong_etag, response_etag
 from .upstream import head_object as _http_head_object
 
 _SINGLE_PUT_LIMIT_BYTES = 5 << 30  # 5 GiB single-object PUT cap on S3/R2
@@ -46,6 +46,7 @@ class R2ObjectStore:
     """Thread-safe Cloudflare R2 / S3 object store implementing DDK ObjectStoragePort + snapshot ops."""
 
     thread_safe = True
+    supports_conditional_copy = True
 
     def __init__(
         self,
@@ -165,18 +166,22 @@ class R2ObjectStore:
             if _is_precondition_error(exc):
                 raise CatalogError(
                     "CATALOG-UPSTREAM-MUTATED",
-                    f"R2 object {clean!r} ETag precondition failed",
+                    f"R2 object {clean!r} ETag precondition failed. Reinspect before retrying.",
                 ) from exc
             raise CatalogError("CATALOG-STORAGE-IO", f"R2 get_object {clean!r} failed: {exc}") from exc
         body = resp["Body"]
+        try:
+            if if_match is not None:
+                require_strong_etag(resp.get("ETag"), clean, if_match)
+        except CatalogError:
+            body.close()
+            raise
         if stream:
             return body
         try:
             return body.read()
         finally:
-            close_fn = getattr(body, "close", None)
-            if callable(close_fn):
-                close_fn()
+            body.close()
 
     def get_bytes(
         self,
@@ -272,13 +277,12 @@ class R2ObjectStore:
             res["bytes"] = size
             return res
         clean = key.lstrip("/")
-        if if_none_match:
-            try:
-                self.head_object(clean)
-                raise CatalogError("CATALOG-REMOTE-CONFLICT", f"R2 object {clean!r} already exists")
-            except CatalogError as exc:
-                if exc.code != "CATALOG-OBJECT-MISSING":
-                    raise
+        if if_none_match or if_match is not None:
+            # upload_file cannot pass preconditions to CompleteMultipartUpload. A HEAD check
+            # followed by an unconditional upload could overwrite another writer's snapshot.
+            raise CatalogError(
+                "CATALOG-STORAGE-IO", f"Conditional multipart upload is unavailable for {clean!r}"
+            )
         extra_args: dict[str, Any] = {"ContentType": content_type}
         if cache_control is not None:
             extra_args["CacheControl"] = cache_control
@@ -292,6 +296,8 @@ class R2ObjectStore:
         dest_key: str,
         *,
         source_bucket: str | None = None,
+        source_if_match: str | None = None,
+        if_none_match: bool = False,
         content_type: str | None = None,
         cache_control: str | None = None,
     ) -> dict[str, Any]:
@@ -303,6 +309,10 @@ class R2ObjectStore:
             "Key": dst_clean,
             "CopySource": {"Bucket": src_bkt, "Key": src_clean},
         }
+        if source_if_match is not None:
+            kwargs["CopySourceIfMatch"] = require_strong_etag(source_if_match, src_clean)
+        if if_none_match:
+            kwargs["IfNoneMatch"] = "*"
         if content_type is not None or cache_control is not None:
             kwargs["MetadataDirective"] = "REPLACE"
             if content_type is not None:
@@ -311,7 +321,17 @@ class R2ObjectStore:
                 kwargs["CacheControl"] = cache_control
         try:
             resp = self._client().copy_object(**kwargs)
+        except ParamValidationError as exc:
+            # Older botocore models lack destination conditions on CopyObject.
+            raise CatalogError("CATALOG-COPY-UNSUPPORTED", str(exc)) from exc
         except ClientError as exc:
+            if _s3_error_code(exc) in {"NotImplemented", "UnsupportedHeader", "InvalidRequest"}:
+                raise CatalogError("CATALOG-COPY-UNSUPPORTED", str(exc)) from exc
+            if _is_precondition_error(exc):
+                raise CatalogError(
+                    "CATALOG-REMOTE-CONFLICT",
+                    f"Copy condition failed for {src_clean!r}. Reinspect before retrying.",
+                ) from exc
             if _is_missing_error(exc):
                 raise CatalogError("CATALOG-OBJECT-MISSING", f"Copy source {src_clean!r} not found") from exc
             raise CatalogError(
@@ -437,6 +457,7 @@ class UpstreamHttpStorageAdapter:
         if byte_range is not None:
             start, end_inclusive = byte_range
             head = self.head_object(clean)
+            require_strong_etag(head.get("etag"), clean, if_match)
             reader = HttpRangeParquetReader(
                 url,
                 expected_byte_size=head["size"],
@@ -454,21 +475,21 @@ class UpstreamHttpStorageAdapter:
 
         from .upstream import _urlopen_with_retry
 
-        headers = {"User-Agent": self.user_agent, "Connection": "close"}
-        if if_match:
-            headers["If-Match"] = if_match
+        etag = require_strong_etag(self.head_object(clean).get("etag"), clean, if_match)
+        headers = {
+            "User-Agent": self.user_agent,
+            "Connection": "close",
+            "Accept-Encoding": "identity",
+            "If-Match": etag,
+        }
         try:
             with _urlopen_with_retry(
                 lambda: urllib.request.Request(url, method="GET", headers=headers),
                 timeout=self.timeout,
             ) as resp:
+                response_etag(resp.headers, url, etag)
                 return resp.read()
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote object {clean!r} not found") from exc
-            if exc.code == 412:
-                raise CatalogError(
-                    "CATALOG-UPSTREAM-MUTATED",
-                    f"Remote object {clean!r} ETag mismatch",
-                ) from exc
             raise CatalogError("CATALOG-STORAGE-IO", f"GET {url} failed with HTTP {exc.code}") from exc

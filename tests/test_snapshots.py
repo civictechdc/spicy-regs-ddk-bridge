@@ -16,15 +16,21 @@ import pytest
 from botocore.exceptions import ClientError
 from ddk.catalog_access import CatalogError
 
-from spicy_regs_ddk_bridge.r2_store import R2ObjectStore
+from spicy_regs_ddk_bridge.r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from spicy_regs_ddk_bridge.snapshots import (
     empty_snapshot_state,
     prune_expired_snapshots,
     record_release_in_state,
+    snapshot_key_for_probe,
     sync_snapshots,
 )
 from spicy_regs_ddk_bridge.tables import TableSpec
-from spicy_regs_ddk_bridge.upstream import UpstreamProbe, discover_upstream_tables
+from spicy_regs_ddk_bridge.upstream import (
+    HttpRangeParquetReader,
+    UpstreamProbe,
+    discover_upstream_tables,
+    inspect_remote_parquet,
+)
 
 
 def _make_parquet_bytes(tbl: pa.Table) -> bytes:
@@ -87,6 +93,7 @@ class _FakeBoto3S3Client:
             obj = self._objects().get((Bucket, Key))
             if obj is None:
                 raise self._err("NoSuchKey", 404, f"Missing {Key}")
+            self._state["gets"].append((Key, IfMatch))
             if IfMatch is not None and obj["etag"] != IfMatch:
                 raise self._err("PreconditionFailed", 412, "ETag mismatch")
             data = obj["data"]
@@ -133,6 +140,8 @@ class _FakeBoto3S3Client:
         Bucket: str,
         Key: str,
         CopySource: dict[str, str],
+        CopySourceIfMatch: str | None = None,
+        IfNoneMatch: str | None = None,
         MetadataDirective: str | None = None,
         ContentType: str | None = None,
         CacheControl: str | None = None,
@@ -143,6 +152,10 @@ class _FakeBoto3S3Client:
             src = self._objects().get((src_bkt, src_key))
             if src is None:
                 raise self._err("NoSuchKey", 404, f"Copy source missing: {src_key}")
+            if CopySourceIfMatch is not None and src["etag"] != CopySourceIfMatch:
+                raise self._err("PreconditionFailed", 412, "Source changed")
+            if IfNoneMatch == "*" and (Bucket, Key) in self._objects():
+                raise self._err("PreconditionFailed", 412, "Already exists")
             self._objects()[(Bucket, Key)] = {
                 "data": src["data"],
                 "etag": src["etag"],
@@ -202,6 +215,7 @@ def _make_fake_r2_store(bucket: str = "test-bkt") -> tuple[R2ObjectStore, dict[s
         "objects": {},
         "lock": threading.Lock(),
         "puts": [],
+        "gets": [],
         "copies": [],
         "deletes": [],
     }
@@ -214,6 +228,9 @@ class _SimpleHttpFixtureServer:
         self.files: dict[str, tuple[bytes, str]] = {}
         self.get_paths: list[str] = []
         self.head_paths: list[str] = []
+        self.conditions: list[str | None] = []
+        self.ranges: list[tuple[int, int]] = []
+        self.honor_condition = False
         parent = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
@@ -232,7 +249,8 @@ class _SimpleHttpFixtureServer:
                 raw, etag = entry
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(raw)))
-                self.send_header("ETag", etag)
+                if etag:
+                    self.send_header("ETag", etag)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Last-Modified", "Wed, 02 Dec 2026 12:00:00 GMT")
                 self.end_headers()
@@ -249,20 +267,28 @@ class _SimpleHttpFixtureServer:
                     self.end_headers()
                     return
                 raw, etag = entry
+                condition = self.headers.get("If-Match")
+                parent.conditions.append(condition)
+                if parent.honor_condition and condition and condition != etag:
+                    self.send_error(412)
+                    return
                 if rng and rng.startswith("bytes="):
                     s_str, e_str = rng.removeprefix("bytes=").split("-", 1)
                     s, e = int(s_str), min(int(e_str), len(raw) - 1)
+                    parent.ranges.append((s, e + 1))
                     chunk = raw[s : e + 1]
                     self.send_response(206)
                     self.send_header("Content-Range", f"bytes {s}-{e}/{len(raw)}")
                     self.send_header("Content-Length", str(len(chunk)))
-                    self.send_header("ETag", etag)
+                    if etag:
+                        self.send_header("ETag", etag)
                     self.end_headers()
                     self.wfile.write(chunk)
                     return
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(raw)))
-                self.send_header("ETag", etag)
+                if etag:
+                    self.send_header("ETag", etag)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -424,6 +450,235 @@ def test_etag_incremental_sync_and_same_bucket_copy() -> None:
         assert srv.get_paths == []
         assert synced_sb[0].copy_mode == "same-bucket-copy"
         assert len(shared["copies"]) == 1
+
+
+def _versions() -> tuple[bytes, bytes]:
+    # Changing only the middle value preserves length, row count, min/max and footer bytes.
+    def encode(value: int) -> bytes:
+        buf = io.BytesIO()
+        pq.write_table(pa.table({"value": [1, value, 9]}), buf, compression="NONE", use_dictionary=False)
+        return buf.getvalue()
+
+    return encode(2), encode(7)
+
+
+def _inspect(server: _SimpleHttpFixtureServer) -> UpstreamProbe:
+    return inspect_remote_parquet(
+        f"{server.base_url}/test.parquet",
+        table_name="test",
+        upstream_key="test.parquet",
+        allow_insecure_http=True,
+    )
+
+
+@pytest.mark.parametrize("honor_condition", [True, False])
+def test_sync_refuses_changed_bytes_and_requires_fresh_discovery(honor_condition: bool) -> None:
+    first, second = _versions()
+    store, shared = _make_fake_r2_store()
+    with _SimpleHttpFixtureServer() as server:
+        server.honor_condition = honor_condition
+        server.files["test.parquet"] = (first, '"A"')
+        stale = _inspect(server)
+        server.files["test.parquet"] = (second, '"B"')
+        state = empty_snapshot_state()
+        with pytest.raises(CatalogError, match="(?i)reinspect"):
+            sync_snapshots([stale], store=store, state=state, snapshot_prefix="snapshots")
+        assert len(server.conditions) == len(server.ranges) + 1
+        assert set(server.conditions) == {'"A"'}
+        server.conditions.clear()
+        assert not shared["puts"] and not state["objects"]
+        current = _inspect(server)
+        assert stale.size == current.size and stale.footer_sha256 == current.footer_sha256
+        assert sha256(first).digest() != sha256(second).digest()
+        result, _ = sync_snapshots([current], store=store, state=state, snapshot_prefix="snapshots")
+        assert set(server.conditions) == {'"B"'}
+        assert result[0].etag == '"B"' and result[0].sha256 == sha256(second).hexdigest()
+
+
+@pytest.mark.parametrize("rows", [3, 50_000])
+def test_unchanged_discovery_and_sync_do_not_read_full_source(rows: int) -> None:
+    data = _make_parquet_bytes(pa.table({"value": range(rows)}))
+    store, shared = _make_fake_r2_store()
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (data, '"A"')
+        _, state = sync_snapshots(
+            [_inspect(server)], store=store, state=empty_snapshot_state(), snapshot_prefix="snap"
+        )
+        server.ranges.clear()
+        server.get_paths.clear()
+        shared["puts"].clear()
+        snapshots, _ = sync_snapshots([_inspect(server)], store=store, state=state, snapshot_prefix="snap")
+        assert snapshots[0].reused and not server.get_paths and not shared["puts"]
+        size = len(data)
+        footer_size = int.from_bytes(data[-8:-4], "little")
+        bytes_read = sum(end - start for start, end in server.ranges)
+        assert bytes_read < size
+        if rows == 3:
+            assert bytes_read == footer_size + 12
+        else:
+            assert bytes_read <= 65536 + 4 and len(server.ranges) == 2
+
+
+def test_http_requires_a_single_strong_matching_etag_for_every_read() -> None:
+    data, _ = _versions()
+    store, shared = _make_fake_r2_store()
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (data, '"A"')
+        probe = _inspect(server)
+        for tag in ["", 'W/"A"', "A", '"A","B"', '"a"']:
+            server.files["test.parquet"] = (data, tag)
+            if tag != '"a"':
+                with pytest.raises(CatalogError, match="ETag"):
+                    _inspect(server)
+            with pytest.raises(CatalogError, match="ETag"):
+                HttpRangeParquetReader(
+                    probe.url, expected_byte_size=probe.size, etag=probe.etag, allow_insecure_http=True
+                )
+            with pytest.raises(CatalogError, match="ETag"):
+                sync_snapshots([probe], store=store, state=empty_snapshot_state(), snapshot_prefix="snap")
+        assert not shared["puts"]
+
+
+def test_http_adapter_checks_the_requested_version_on_ranges_and_full_reads() -> None:
+    first, second = _versions()
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (first, '"A"')
+        adapter = UpstreamHttpStorageAdapter(server.base_url, allow_insecure_http=True)
+        adapter.head_object("test.parquet")
+        server.files["test.parquet"] = (second, '"B"')
+        for byte_range in [None, (0, 3)]:
+            with pytest.raises(CatalogError, match="ETag"):
+                adapter.get_bytes("test.parquet", byte_range=byte_range, if_match='"B"')
+            with pytest.raises(CatalogError, match="ETag"):
+                adapter.get_bytes("test.parquet", byte_range=byte_range, if_match='"A"')
+        assert server.conditions == ['"A"', '"A"']
+
+
+def test_same_bucket_uploads_verified_bytes_if_copy_conditions_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = _versions()
+    store, shared = _make_fake_r2_store()
+    tag = store.put_bytes("test.parquet", first)["etag"]
+
+    def unsupported(client: _FakeBoto3S3Client, **kwargs: Any) -> None:
+        assert kwargs["CopySourceIfMatch"] == tag and kwargs["IfNoneMatch"] == "*"
+        store.put_bytes("test.parquet", second)
+        raise client._err("NotImplemented", 501, "Unsupported header")
+
+    monkeypatch.setattr(_FakeBoto3S3Client, "copy_object", unsupported)
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (first, tag)
+        items, _ = sync_snapshots(
+            [_inspect(server)], store=store, state=empty_snapshot_state(), snapshot_prefix="snap",
+            same_bucket_copy=True,
+        )
+        assert items[0].copy_mode == "stream-upload"
+        assert store.get_bytes(items[0].snapshot_key) == first
+        assert store.get_bytes("test.parquet") == second
+        assert not shared["copies"] and not server.get_paths
+
+
+def test_same_bucket_rejects_ignored_get_condition(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _versions()
+    store, shared = _make_fake_r2_store()
+    tag = store.put_bytes("test.parquet", first)["etag"]
+    original = _FakeBoto3S3Client.get_object
+
+    def ignore(client: _FakeBoto3S3Client, **kwargs: Any) -> dict[str, Any]:
+        assert kwargs.pop("IfMatch") == tag
+        store.put_bytes("test.parquet", second)
+        return original(client, **kwargs)
+
+    monkeypatch.setattr(_FakeBoto3S3Client, "get_object", ignore)
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (first, tag)
+        with pytest.raises(CatalogError, match="ETag"):
+            sync_snapshots(
+                [_inspect(server)], store=store, state=empty_snapshot_state(), snapshot_prefix="snap",
+                same_bucket_copy=True,
+            )
+        assert not shared["copies"] and set(shared["puts"]) == {"test.parquet"}
+
+
+def test_same_bucket_source_must_still_match_at_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _versions()
+    store, shared = _make_fake_r2_store()
+    tag = store.put_bytes("test.parquet", first)["etag"]
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (first, tag)
+        probe = _inspect(server)
+        original = _FakeBoto3S3Client.copy_object
+
+        def swap(client: _FakeBoto3S3Client, **kwargs: Any) -> dict[str, Any]:
+            store.put_bytes("test.parquet", second)
+            return original(client, **kwargs)
+
+        monkeypatch.setattr(_FakeBoto3S3Client, "copy_object", swap)
+        with pytest.raises(CatalogError, match="(?i)reinspect"):
+            sync_snapshots(
+                [probe], store=store, state=empty_snapshot_state(), snapshot_prefix="snap",
+                same_bucket_copy=True,
+            )
+        assert shared["gets"] == [("test.parquet", tag)]
+        assert not shared["copies"] and not server.get_paths
+
+
+@pytest.mark.parametrize("when", ["existing", "conflict", "uploaded", "warm"])
+def test_rejects_wrong_same_length_destination(when: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _versions()
+    store, _ = _make_fake_r2_store()
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (first, '"A"')
+        probe = _inspect(server)
+        state = empty_snapshot_state()
+        key = snapshot_key_for_probe("snap", probe, sha256(first).hexdigest())
+        if when == "warm":
+            _, state = sync_snapshots([probe], store=store, state=state, snapshot_prefix="snap")
+        if when in {"warm", "existing"}:
+            store.put_bytes(key, second)
+        else:
+            original = store.put_file
+
+            def race(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                if when == "conflict":
+                    store.put_bytes(key, second)
+                    return original(*args, **kwargs)
+                response = original(*args, **kwargs)
+                store.put_bytes(key, second)
+                return response
+
+            monkeypatch.setattr(store, "put_file", race)
+        with pytest.raises(CatalogError, match="SHA-256"):
+            sync_snapshots([probe], store=store, state=state, snapshot_prefix="snap")
+        assert store.get_bytes(key) == second
+
+
+def test_reuse_requires_verified_state_and_unchanged_destination() -> None:
+    first, _ = _versions()
+    store, shared = _make_fake_r2_store()
+    with _SimpleHttpFixtureServer() as server:
+        server.files["test.parquet"] = (first, '"A"')
+        probe = _inspect(server)
+        result, state = sync_snapshots(
+            [probe], store=store, state=empty_snapshot_state(), snapshot_prefix="snap"
+        )
+        key = result[0].snapshot_key
+        assert shared["gets"] == [(key, store.head_object(key)["etag"])]
+        server.get_paths.clear()
+        shared["gets"].clear()
+        shared["puts"].clear()
+        warm, _ = sync_snapshots([probe], store=store, state=state, snapshot_prefix="snap")
+        assert warm[0].reused and not server.get_paths and not shared["gets"] and not shared["puts"]
+        for field, value in [
+            ("snapshot_etag", None), ("snapshot_key", "alien"), ("sha256", "a" * 64),
+            ("md5", "f" * 32), ("upstream_url", "https://different.test/"), ("rows", 42),
+        ]:
+            entry = state["objects"]["test.parquet"]
+            damaged = {"objects": {"test.parquet": {**entry, field: value}}}
+            _, repaired = sync_snapshots([probe], store=store, state=damaged, snapshot_prefix="snap")
+            assert repaired["objects"] == state["objects"]
+        assert not shared["puts"]
 
 
 def test_discovery_404_skipping_for_optional_tables_and_missing_comment_agencies() -> None:
