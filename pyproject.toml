@@ -32,7 +32,7 @@ dev = [
 spicy-regs-ddk-bridge = "spicy_regs_ddk_bridge.cli:main"
 
 [tool.uv.sources]
-data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "7ac376b7177cf9ea39ba0afbd2c8ba9d3f21e95c" }
+data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "186944c2c3768fcfa3094309b24c03ba314160c3" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spicy_regs_ddk_bridge"]

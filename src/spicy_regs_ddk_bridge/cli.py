@@ -261,10 +261,8 @@ def _build_external_tables(
     *,
     probes_by_table: Mapping[str, list[UpstreamProbe]],
     descriptions: Mapping[str, Mapping[str, Any]],
-    mirror_snapshots: bool,
     synced_by_upstream: Mapping[str, SyncedSnapshot] | None = None,
     public_base_url: str | None = None,
-    provisional_dry_run_digests: bool = False,
     allow_insecure_http: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[ExternalTableSpec], list[str], dict[str, str]]:
     """Construct ODCS contracts + ExternalTableSpec objects for live_external or pinned mode."""
@@ -272,7 +270,7 @@ def _build_external_tables(
     external_tables: list[ExternalTableSpec] = []
     member_urls: list[str] = []
     url_by_key: dict[str, str] = {}
-    source_mode = "pinned" if mirror_snapshots else "live_external"
+    source_mode = "pinned" if synced_by_upstream is not None else "live_external"
 
     for spec in selected:
         plist = probes_by_table.get(spec.name)
@@ -287,7 +285,7 @@ def _build_external_tables(
         members: list[ExternalParquetObjectSpec] = []
         for idx, probe in enumerate(plist):
             out_name = probe.table_name if len(plist) == 1 else f"{probe.table_name}__{idx}"
-            if mirror_snapshots and synced_by_upstream is not None:
+            if synced_by_upstream is not None:
                 synced = synced_by_upstream[probe.upstream_key]
                 assert public_base_url is not None
                 m_url = urljoin(public_base_url.rstrip("/") + "/", synced.snapshot_key.lstrip("/"))
@@ -299,18 +297,6 @@ def _build_external_tables(
                 m_etag: str | None = synced.snapshot_etag
                 m_size: int | None = synced.size
                 m_rows: int | None = synced.rows
-            elif mirror_snapshots and provisional_dry_run_digests:
-                m_url = probe.url
-                remote_key = probe.upstream_key
-                m_sha256 = sha256(
-                    f"dry-run:{probe.upstream_key}:{probe.etag}:{probe.size}:{probe.footer_sha256}".encode()
-                ).hexdigest()
-                m_blake3 = None
-                m_md5 = None
-                m_footer = probe.footer_sha256
-                m_etag = probe.etag
-                m_size = probe.size
-                m_rows = probe.rows
             else:
                 m_url = probe.url
                 remote_key = probe.upstream_key
@@ -453,8 +439,6 @@ def run_dry_run(
         selected,
         probes_by_table=probes_by_table,
         descriptions=descriptions,
-        mirror_snapshots=mirror_snapshots,
-        provisional_dry_run_digests=mirror_snapshots,
         allow_insecure_http=allow_insecure_http,
     )
     all_timestamps = [
@@ -542,16 +526,16 @@ def run_dry_run(
         )
 
     table_summary = _summarize_tables(probes_by_table)
-    source_mode = "pinned" if mirror_snapshots else "live_external"
+    # A dry run reads the source in place. Only a real copy has a verified digest.
     return {
         "action": "dry-run",
         "status": "ok",
         "dataset": DEFAULT_DATASET_ID,
-        "source_mode": source_mode,
+        "source_mode": "live_external",
         "mirror_snapshots": mirror_snapshots,
         "release_id": bundle.release_id,
         "observed_at": observed_at,
-        "digest_mode": "provisional-dry-run" if mirror_snapshots else "live-external-zero-copy",
+        "digest_mode": "live-external-zero-copy",
         "upstream_base_url": upstream_base_url.rstrip("/"),
         "public_base_url": eff_public_base,
         "pointer_key": dest.pointer_key,
@@ -650,7 +634,6 @@ def run_publish(
         selected,
         probes_by_table=probes_by_table,
         descriptions=descriptions,
-        mirror_snapshots=mirror_snapshots,
         synced_by_upstream=synced_by_upstream if mirror_snapshots else None,
         public_base_url=eff_public_base,
         allow_insecure_http=allow_insecure_http,
