@@ -314,10 +314,10 @@ def _seed_sample_corpus(srv: _MockR2AndUpstreamServer, tmp_path: Path) -> Path:
 
 
 def _mount_published_catalog(
-    srv: _MockR2AndUpstreamServer, mount_dir: Path
+    srv: _MockR2AndUpstreamServer, mount_dir: Path, pointer_key: str = cli.DEFAULT_POINTER_KEY
 ) -> tuple[Path, str]:
     mount_dir.mkdir(parents=True, exist_ok=True)
-    ptr_raw = srv.r2_objects[(srv.bucket, "ddk-catalogs/civictechdc-spicy-regs/current.json")]["data"]
+    ptr_raw = srv.r2_objects[(srv.bucket, pointer_key)]["data"]
     ptr = json.loads(ptr_raw)
     man_key = ptr["release_manifest"]["remote_key"]
     manifest = json.loads(srv.r2_objects[(srv.bucket, man_key)]["data"])
@@ -857,3 +857,47 @@ def test_stale_writer_preserves_newer_release(mirror, monkeypatch: pytest.Monkey
     assert store.get_bytes(_POINTER) == winner[_POINTER]
     assert store.get_bytes(_STATE) == winner[_STATE]
     assert store.get_bytes(key) == newest
+
+
+def test_lost_pointer_ack_keeps_pinned_reader_after_source_changes(
+    mirror, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    srv, store, publish = mirror
+    publish()
+    prior_state = store.get_bytes(_STATE)
+    second = _meetings(3)
+    srv.upstream_files[_SOURCE] = (second, '"B"')
+    put = store.put_bytes
+
+    def lose_ack(key, data, **kwargs):
+        result = put(key, data, **kwargs)
+        if key == _POINTER:
+            raise RuntimeError("lost pointer acknowledgment")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "put_bytes", lose_ack)
+        with pytest.raises(RuntimeError, match="lost pointer acknowledgment"):
+            publish()
+    assert store.get_bytes(_STATE) == prior_state
+    mounted, lock = _mount_published_catalog(srv, tmp_path / "second", _POINTER)
+
+    def read_second():
+        response = serve_catalog_read(
+            mounted, expected_lock_sha256=lock, dataset="oira-meetings", allow_insecure_http=True,
+        )
+        assert response["status"] == "ok", response.get("reason")
+        return response["rows"]
+
+    expected = pq.read_table(io.BytesIO(second)).to_pylist()
+    assert read_second() == expected
+    key = f"{_PREFIX}/snapshots/oira_meetings/{sha256(second).hexdigest()}.parquet"
+    srv.r2_objects[srv.bucket, key]["last_modified"] = datetime.now(timezone.utc) - timedelta(days=2)
+    srv.upstream_files[_SOURCE] = (_meetings(4), '"C"')
+    receipt = publish()
+    assert receipt["status"] == "committed"
+    assert receipt["prune"]["candidates"] == [key]
+    assert read_second() == expected
+    assert receipt["prune"]["status"] == "preview"
+    assert receipt["prune"]["dry_run"] is True
+    assert receipt["prune"]["deleted"] == []

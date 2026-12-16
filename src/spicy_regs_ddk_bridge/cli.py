@@ -35,6 +35,7 @@ from .r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from .snapshots import (
     SnapshotPublicationStore,
     SyncedSnapshot,
+    check_cleanup_versions,
     load_snapshot_state,
     prune_expired_snapshots,
     record_release_in_state,
@@ -771,6 +772,8 @@ def run_publish(
             saved = save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
             state_etag = saved.get("etag")
 
+        # A lost pointer acknowledgment can leave a release out of state, and
+        # another writer can select a candidate after the last version check.
         prune_receipt = prune_expired_snapshots(
             eff_store,
             snapshot_prefix=snapshot_prefix,
@@ -778,9 +781,13 @@ def run_publish(
             retain_releases=retain_releases,
             min_age_hours=min_age_hours,
             extra_protected_keys=active_snap_keys,
-            expected_etags={snapshot_state_key: state_etag, dest.pointer_key: committed_etag},
-            dry_run=False,
+            dry_run=True,
         )
+        if prune_receipt["candidates"]:
+            check_cleanup_versions(
+                eff_store, {snapshot_state_key: state_etag, dest.pointer_key: committed_etag},
+            )
+        prune_receipt["status"] = "preview"
         reused_count = sum(1 for s in synced_list if s.reused)
         uploaded_count = sum(1 for s in synced_list if s.copy_mode == "stream-upload")
         mirrored_bytes = sum(s.size for s in synced_list if not s.reused)
@@ -947,6 +954,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Opt in to ETag-incremental Parquet snapshot mirroring to R2 (sourceMode='pinned'). "
+            "Publication previews cleanup and never deletes snapshots. "
             "Default publishes zero-copy sourceMode='live_external' metadata pointing directly upstream."
         ),
     )
@@ -954,13 +962,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--retain-releases",
         type=int,
         default=5,
-        help="Snapshots to retain across releases when --mirror-snapshots is set (default: 5)",
+        help="Recent recorded releases protected in the snapshot cleanup preview (default: 5)",
     )
     parser.add_argument(
         "--min-age-hours",
         type=float,
         default=24.0,
-        help="Minimum age in hours before unreferenced snapshots are pruned (default: 24)",
+        help="Minimum snapshot age in hours for inclusion in the cleanup preview (default: 24)",
     )
     parser.add_argument(
         "--same-bucket-copy",

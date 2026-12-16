@@ -467,6 +467,13 @@ def _coerce_utc_datetime(value: Any) -> datetime | None:
     return None
 
 
+def check_cleanup_versions(store: Any, expected_etags: Mapping[str, str | None]) -> None:
+    """Reject a cleanup list if another writer changed the state or pointer while listing."""
+    for key, expected in expected_etags.items():
+        if not expected or store.head_object(key).get("etag") != expected:
+            raise CatalogError("CATALOG-REMOTE-CONFLICT", f"Refusing stale cleanup after {key!r} changed")
+
+
 def prune_expired_snapshots(
     store: Any,
     *,
@@ -516,10 +523,7 @@ def prune_expired_snapshots(
 
     deleted: list[str] = []
     if not dry_run and candidates:
-        # A concurrent release can start referencing an old object while we list it.
-        for key, expected in (expected_etags or {}).items():
-            if not expected or store.head_object(key).get("etag") != expected:
-                raise CatalogError("CATALOG-REMOTE-CONFLICT", f"Refusing stale cleanup after {key!r} changed")
+        check_cleanup_versions(store, expected_etags or {})
         deleted = list(store.delete_objects(candidates))
 
     return {
