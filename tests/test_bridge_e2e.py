@@ -9,7 +9,7 @@ import socketserver
 import subprocess
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from botocore.exceptions import ClientError
 from ddk.catalog_access import CatalogError, serve_catalog_read
 from ddk.documents import validate_document
 
+from spicy_regs_ddk_bridge import cli
 from spicy_regs_ddk_bridge.cli import run_dry_run, run_publish, run_verify_live
 from spicy_regs_ddk_bridge.r2_store import R2ObjectStore
 
@@ -677,7 +678,7 @@ def mirror(tmp_path: Path):
         yield srv, store, publish
 
 
-@pytest.mark.parametrize("when", ["verification", "range", "staging", "public"])
+@pytest.mark.parametrize("when", ["verification", "range", "staging", "public", "public_get"])
 def test_snapshot_swap_refuses_pointer_and_state(mirror, monkeypatch: pytest.MonkeyPatch, when: str):
     srv, store, publish = mirror
     if when == "staging":
@@ -716,14 +717,18 @@ def test_snapshot_swap_refuses_pointer_and_state(mirror, monkeypatch: pytest.Mon
             swap()
         return result
 
+    conditional_ranges = []
+
     def stale_public(request, path):
-        if path == f"/r2/{snapshot}":
+        if path == f"/r2/{snapshot}" and (when == "public" or request.command == "GET"):
+            if match := request.headers.get("If-Match"):
+                conditional_ranges.append((match, request.headers.get("Range")))
             return second, '"stale"', "application/vnd.apache.parquet"
         return lookup(request, path)
 
     if when == "staging":
         monkeypatch.setattr(store, "put_bytes", after_staging)
-    elif when == "public":
+    elif when in {"public", "public_get"}:
         handler = srv._srv.RequestHandlerClass
         lookup = handler._lookup
         monkeypatch.setattr(handler, "_lookup", stale_public)
@@ -731,7 +736,10 @@ def test_snapshot_swap_refuses_pointer_and_state(mirror, monkeypatch: pytest.Mon
         monkeypatch.setattr(store, "read_object", after_read)
     with pytest.raises(CatalogError, match="ETag"):
         publish()
-    assert store.get_bytes(snapshot) == (first if when == "public" else second)
+    assert store.get_bytes(snapshot) == (first if when in {"public", "public_get"} else second)
+    if when == "public_get":
+        expected = f"bytes={len(first) - 8}-{len(first) - 1}"
+        assert conditional_ranges == [(store.head_object(snapshot)["etag"], expected)]
     for key, original in before.items():
         assert srv.r2_objects.get((srv.bucket, key)) == original
 
@@ -798,3 +806,54 @@ def test_already_published_repair_respects_competing_state(mirror, monkeypatch: 
     assert exc.value.code == "CATALOG-REMOTE-CONFLICT"
     assert store.get_bytes(_STATE) == winner
     assert store.get_bytes(_POINTER) == pointer
+
+
+@pytest.mark.parametrize("pause", ["first_sync", "update_sync", "cleanup"])
+def test_stale_writer_preserves_newer_release(mirror, monkeypatch: pytest.MonkeyPatch, pause: str):
+    srv, store, publish = mirror
+    if pause != "first_sync":
+        publish()
+    newest = _meetings(7)
+    key = f"{_PREFIX}/snapshots/oira_meetings/{sha256(newest).hexdigest()}.parquet"
+    winner = {}
+
+    def publish_newer():
+        srv.upstream_files[_SOURCE] = (newest, '"newest"')
+        receipt = publish()
+        assert receipt["status"] == "committed"
+        winner[_POINTER] = store.get_bytes(_POINTER)
+        winner[_STATE] = store.get_bytes(_STATE)
+        assert json.loads(winner[_POINTER])["release_id"] == receipt["release_id"]
+        assert json.loads(winner[_STATE])["objects"][_SOURCE]["snapshot_key"] == key
+
+    if pause == "cleanup":
+        # An old, untracked object becomes live after the first writer lists it for removal.
+        store.put_bytes(key, newest, content_type="application/vnd.apache.parquet")
+        srv.r2_objects[srv.bucket, key]["last_modified"] = datetime.now(timezone.utc) - timedelta(days=2)
+        list_objects = store.list_objects
+
+        def after_list(prefix):
+            objects = list_objects(prefix)
+            monkeypatch.setattr(store, "list_objects", list_objects)
+            publish_newer()
+            return objects
+
+        monkeypatch.setattr(store, "list_objects", after_list)
+    else:
+        srv.upstream_files[_SOURCE] = (_meetings(3), '"older"')
+        sync = cli.sync_snapshots
+
+        def after_sync(*args, **kwargs):
+            result = sync(*args, **kwargs)
+            monkeypatch.setattr(cli, "sync_snapshots", sync)
+            publish_newer()
+            return result
+
+        monkeypatch.setattr(cli, "sync_snapshots", after_sync)
+
+    with pytest.raises(CatalogError) as conflict:
+        publish()
+    assert conflict.value.code == "CATALOG-REMOTE-CONFLICT"
+    assert store.get_bytes(_POINTER) == winner[_POINTER]
+    assert store.get_bytes(_STATE) == winner[_STATE]
+    assert store.get_bytes(key) == newest

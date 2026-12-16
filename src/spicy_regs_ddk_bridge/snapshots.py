@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import dataclass
@@ -20,7 +20,14 @@ from ddk.catalog_access import CatalogError
 from ddk.catalog_query import compute_parquet_footer_sha256
 from ddk.publication import PARQUET_CONTENT_TYPE
 
-from .upstream import USER_AGENT, UpstreamProbe, _urlopen_with_retry, require_strong_etag, response_etag
+from .upstream import (
+    USER_AGENT,
+    HttpRangeParquetReader,
+    UpstreamProbe,
+    _urlopen_with_retry,
+    require_strong_etag,
+    response_etag,
+)
 
 SNAPSHOT_STATE_SCHEMA_VERSION = "spicy-regs-ddk-snapshot-state-v1"
 _STREAM_CHUNK_BYTES = 1 << 20  # 1 MiB streaming buffer
@@ -50,12 +57,15 @@ class SnapshotPublicationStore:
 
     def __init__(
         self, store: Any, snapshots: Sequence[SyncedSnapshot], *,
-        pointer_key: str, public_head: Callable[[str], Mapping[str, Any]], max_workers: int,
+        pointer_key: str, public_urls: Mapping[str, str], max_workers: int,
+        allow_insecure_http: bool, user_agent: str,
     ) -> None:
         self._store = store
         self._snapshots = {s.snapshot_key: s for s in snapshots}
         self._pointer_key = pointer_key
-        self._public_head = public_head
+        self._public_urls = public_urls
+        self._allow_insecure_http = allow_insecure_http
+        self._user_agent = user_agent
         self.thread_safe = getattr(store, "thread_safe", False)
         self._workers = max_workers if self.thread_safe else 1
 
@@ -79,7 +89,14 @@ class SnapshotPublicationStore:
     def check_versions(self) -> None:
         """Recheck public and origin tags after DDK's public schema reads."""
         def check(key: str) -> None:
-            self._check_head(key, self._public_head(key))
+            # A cached GET can disagree with a fresh HEAD. Check both against
+            # the stored version using just the eight-byte Parquet trailer.
+            with HttpRangeParquetReader(
+                self._public_urls[key], etag=self._snapshots[key].snapshot_etag,
+                tail_preload_bytes=8, max_bytes_fetched=8,
+                allow_insecure_http=self._allow_insecure_http, user_agent=self._user_agent,
+            ) as reader:
+                self._check_head(key, {"size": reader.size, "etag": reader.etag})
             self.head_object(key)
 
         with ThreadPoolExecutor(max_workers=self._workers) as pool:
@@ -458,6 +475,7 @@ def prune_expired_snapshots(
     retain_releases: int = 5,
     min_age_hours: float = 24.0,
     extra_protected_keys: Sequence[str] = (),
+    expected_etags: Mapping[str, str | None] | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -498,6 +516,10 @@ def prune_expired_snapshots(
 
     deleted: list[str] = []
     if not dry_run and candidates:
+        # A concurrent release can start referencing an old object while we list it.
+        for key, expected in (expected_etags or {}).items():
+            if not expected or store.head_object(key).get("etag") != expected:
+                raise CatalogError("CATALOG-REMOTE-CONFLICT", f"Refusing stale cleanup after {key!r} changed")
         deleted = list(store.delete_objects(candidates))
 
     return {

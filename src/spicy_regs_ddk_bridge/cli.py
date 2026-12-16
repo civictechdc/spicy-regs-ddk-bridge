@@ -607,6 +607,9 @@ def run_publish(
         bucket_override=getattr(store, "bucket", None),
     )
     eff_store = store if store is not None else R2ObjectStore(bucket=bucket)
+    if mirror_snapshots:
+        # An older run must not adopt a newer writer's pointer after syncing its own files.
+        live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
 
     probes_by_table, warnings = discover_upstream_tables(
         selected,
@@ -643,7 +646,7 @@ def run_publish(
         synced_by_upstream = {}
         observed_at = _deterministic_observed_at([p.last_modified for p in all_probes])
 
-    contracts_by_table, external_tables, member_urls, _ = _build_external_tables(
+    contracts_by_table, external_tables, member_urls, url_by_key = _build_external_tables(
         selected,
         probes_by_table=probes_by_table,
         descriptions=descriptions,
@@ -653,8 +656,8 @@ def run_publish(
         allow_insecure_http=allow_insecure_http,
     )
 
-    # Re-read live CAS pointer immediately before building/committing release
-    live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
+    if not mirror_snapshots:
+        live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
     exp_prior, exp_pointer = _resolve_cas_prior(
         expect_prior_release_id, live_bytes=live_bytes, live_etag=live_etag
     )
@@ -667,7 +670,8 @@ def run_publish(
     if mirror_snapshots:
         publication_store = SnapshotPublicationStore(
             eff_store, synced_list,
-            pointer_key=dest.pointer_key, public_head=fetcher.head_object, max_workers=max_workers,
+            pointer_key=dest.pointer_key, public_urls=url_by_key, max_workers=max_workers,
+            allow_insecure_http=allow_insecure_http, user_agent=user_agent,
         )
 
     with TemporaryDirectory(prefix="spicy-ddk-pub-") as tmp_dir:
@@ -764,7 +768,8 @@ def run_publish(
         # A legacy or repaired entry may point at the same live release. Persist
         # that verification once, ignoring the per-run timestamp on unchanged state.
         if next_state["objects"] != state["objects"] or next_state["releases"] != state["releases"]:
-            save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
+            saved = save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
+            state_etag = saved.get("etag")
 
         prune_receipt = prune_expired_snapshots(
             eff_store,
@@ -773,6 +778,7 @@ def run_publish(
             retain_releases=retain_releases,
             min_age_hours=min_age_hours,
             extra_protected_keys=active_snap_keys,
+            expected_etags={snapshot_state_key: state_etag, dest.pointer_key: committed_etag},
             dry_run=False,
         )
         reused_count = sum(1 for s in synced_list if s.reused)
