@@ -8,7 +8,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from .tables import TableSpec
+from .tables import FEDERAL_REGISTER_KEY, TableSpec
 
 SPICYREGS_CONCEPTS: dict[str, dict[str, str]] = {
     "urn:ddk:regulatory:concept:docket-id": {
@@ -26,8 +26,8 @@ SPICYREGS_CONCEPTS: dict[str, dict[str, str]] = {
     "urn:ddk:regulatory:concept:federal-register-document-number": {
         "conceptKind": "identifier",
         "description": (
-            "Federal Register document number assigned to published agency rules "
-            "and notices."
+            "A Federal Register document number can recur on different dates. "
+            "Use the publication date with the number to identify one document."
         ),
     },
     "urn:ddk:regulatory:concept:rin": {
@@ -173,20 +173,21 @@ SPICYREGS_RELATIONSHIP_SPECS: tuple[_RelSpec, ...] = (
         "fr-docket-links-docket", "fr_docket_links", ("docket_id",), "dockets", ("docket_id",),
         "many_to_one", "Matched Federal Register-to-docket links reference dockets.",
     ),
-    # Federal Register document_number joins (3)
+    # Regulations.gov's posted_date is not the Federal Register publication date.
     _RelSpec(
         "documents-federal-register", "documents", ("fr_doc_num",), "federal_register", ("document_number",),
-        "many_to_one", "Regulations.gov documents cite Federal Register document numbers.",
+        "many_to_many", "Possible Federal Register documents with the cited number. "
+        "If several publication dates match, the citation is ambiguous.",
     ),
     _RelSpec(
         "fr-docket-links-federal-register",
-        "fr_docket_links", ("document_number",), "federal_register", ("document_number",),
-        "many_to_one", "FR-docket links reference Federal Register entries.",
+        "fr_docket_links", FEDERAL_REGISTER_KEY, "federal_register", FEDERAL_REGISTER_KEY,
+        "many_to_one", "Each docket reference points to the Federal Register document published that day.",
     ),
     _RelSpec(
         "state-program-approvals-federal-register",
-        "state_program_approvals", ("document_number",), "federal_register", ("document_number",),
-        "many_to_one", "Extracted state program approvals originate from Federal Register notices.",
+        "state_program_approvals", FEDERAL_REGISTER_KEY, "federal_register", FEDERAL_REGISTER_KEY,
+        "many_to_one", "The Federal Register rule or proposal affecting this state program.",
     ),
     # Agency rollups (12)
     *(
@@ -333,6 +334,9 @@ def build_spicyregs_relationships(
         src_cols = prop_types_by_table.get(spec.source_table)
         tgt_cols = prop_types_by_table.get(spec.target_table)
         if src_cols is None or tgt_cols is None:
+            continue
+        # Even number-only citations need dated targets so readers can distinguish candidates.
+        if spec.target_table == "federal_register" and "publication_date" not in tgt_cols:
             continue
         if any(col not in src_cols for col in spec.source_cols):
             continue
