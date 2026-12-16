@@ -736,6 +736,42 @@ def test_comment_discovery_uses_the_published_files_even_without_monthly_groups(
         assert "comments.parquet" not in srv.head_paths and not srv.get_paths
 
 
+def test_daily_only_checks_the_index_when_it_lists_the_daily_file() -> None:
+    daily = "docket_daily_comment_volume"
+    key = daily + ".parquet"
+    part = "comments/agency/agency_code=A/part-0.parquet"
+    tags = {"comments.parquet": '"flat"', part: '"agency"'}
+    index = pa.table({"agency_code": ["A"]})
+    with _SimpleHttpFixtureServer() as srv:
+        def select_daily():
+            probes, warnings = discover_upstream_tables(
+                resolve_selected_tables(daily), base_url=srv.base_url, allow_insecure_http=True,
+            )
+            assert not warnings and list(probes) == [daily]
+
+        def set_index(members):
+            table = index.replace_schema_metadata({"spicy_regs.comments_etags": json.dumps(members)})
+            data = _make_parquet_bytes(table)
+            srv.files["comments_index.parquet"] = (data, f'"{sha256(data).hexdigest()}"')
+
+        data = _make_parquet_bytes(pa.table({"comment_count": [2]}))
+        srv.files[key] = (data, '"daily"')
+        select_daily()  # Standalone feed with no monthly index.
+        srv.files["comments_index.parquet"] = (_make_parquet_bytes(index), '"legacy"')
+        select_daily()
+        set_index(tags)
+        select_daily()  # Separate daily publisher.
+        set_index({**tags, key: '"daily"'})
+        select_daily()
+        srv.files[key] = (_make_parquet_bytes(pa.table({"comment_count": [77]})), '"changed"')
+        with pytest.raises(CatalogError, match="ETag changed"):
+            select_daily()
+        del srv.files[key]
+        with pytest.raises(CatalogError, match="missing file"):
+            select_daily()
+        assert set(srv.head_paths) == {"comments_index.parquet", key} and not srv.get_paths
+
+
 def test_comment_discovery_refuses_incomplete_or_mixed_members_before_publication() -> None:
     part = "comments/agency/agency_code=A/part-0.parquet"
     daily = "docket_daily_comment_volume.parquet"

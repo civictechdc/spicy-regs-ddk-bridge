@@ -472,12 +472,13 @@ def _index_map(metadata: dict[bytes, bytes], key: bytes) -> dict[str, Any]:
         ) from exc
 
 
-def _comment_inventory(pf: pq.ParquetFile, *, need_partitions: bool) -> _CommentInventory:
+def _comment_inventory(pf: pq.ParquetFile, *, selected: set[str]) -> _CommentInventory:
     """Monthly groups omit comments without a usable docket or posting date."""
     metadata = pf.metadata.metadata or {}
     tagged = _COMMENTS_ETAGS in metadata or _COMMENTS_ROWS in metadata
     indexed = set()
-    if tagged or need_partitions:
+    # A daily-only reader needs just the version list in the footer.
+    if "comments" in selected or (tagged and "comments_index" in selected):
         if "agency_code" not in pf.schema_arrow.names:
             raise CatalogError("CATALOG-REMOTE-INTEGRITY", "Comments index lacks agency_code")
         for batch in pf.iter_batches(columns=["agency_code"]):
@@ -509,7 +510,7 @@ def _comment_inventory(pf: pq.ParquetFile, *, need_partitions: bool) -> _Comment
 def _read_comments_index(
     base_url: str,
     *,
-    need_partitions: bool,
+    selected: set[str],
     head_meta: dict[str, Any] | None = None,
     allow_insecure_http: bool = False,
     user_agent: str = USER_AGENT,
@@ -528,7 +529,7 @@ def _read_comments_index(
         timeout=timeout,
     )
     footer_sha, pf = _open_parquet(reader)
-    inventory = _comment_inventory(pf, need_partitions=need_partitions)
+    inventory = _comment_inventory(pf, selected=selected)
     probe = UpstreamProbe(
         table_name="comments_index",
         upstream_key=idx_key,
@@ -593,33 +594,33 @@ def discover_upstream_tables(
                 else:
                     flat_heads[spec.name] = meta
 
-    # 2. Read comments_index.parquet once if comments or comments_index is present
+    # 2. An index can bind the daily file even if the caller only requested daily counts.
+    selected = {spec.name for spec in selected_tables}
     idx_probe: UpstreamProbe | None = None
     inventory = _CommentInventory([], {}, {})
-    if comments_spec is not None or "comments_index" in flat_heads:
-        idx_head = flat_heads.get("comments_index")
-        if idx_head is None:
-            idx_url = _join_url(base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http)
-            idx_head = head_object(
-                idx_url,
-                user_agent=user_agent,
-                timeout=timeout,
-                allow_insecure_http=allow_insecure_http,
+    idx_head = flat_heads.get("comments_index")
+    if idx_head is None and (comments_spec is not None or _DAILY.name in selected):
+        idx_head = head_object(
+            _join_url(base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http),
+            user_agent=user_agent,
+            timeout=timeout,
+            allow_insecure_http=allow_insecure_http,
+        )
+        if idx_head is None and comments_spec is not None:
+            raise CatalogError(
+                "CATALOG-OBJECT-MISSING",
+                "Required comments_index.parquet returned 404; cannot discover comment partitions",
             )
-            if idx_head is None:
-                raise CatalogError(
-                    "CATALOG-OBJECT-MISSING",
-                    "Required comments_index.parquet returned 404; cannot discover comment partitions",
-                )
+    if idx_head is not None:
         inventory, idx_probe = _read_comments_index(
             base_url,
-            need_partitions=comments_spec is not None,
+            selected=selected,
             head_meta=idx_head,
             allow_insecure_http=allow_insecure_http,
             user_agent=user_agent,
             timeout=timeout,
         )
-        if _DAILY.upstream_key in inventory.etags and any(s.name == _DAILY.name for s in flat_specs):
+        if _DAILY.name in selected and _DAILY.upstream_key in inventory.etags:
             inventory.check_member(_DAILY.upstream_key, flat_heads.get(_DAILY.name))
 
     # 3. Inspect flat table footers concurrently (reusing idx_probe if already read)
@@ -628,7 +629,7 @@ def discover_upstream_tables(
         for spec in flat_specs
         if spec.name in flat_heads and not (spec.name == "comments_index" and idx_probe is not None)
     ]
-    if idx_probe is not None and any(s.name == "comments_index" for s in flat_specs):
+    if idx_probe is not None and "comments_index" in selected:
         probes_by_table["comments_index"] = [idx_probe]
 
     if flat_inspect_specs:
