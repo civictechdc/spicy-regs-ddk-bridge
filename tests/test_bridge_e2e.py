@@ -537,7 +537,8 @@ def test_bridge_e2e_opt_in_mirror_snapshots_pinned(tmp_path: Path) -> None:
         dry_doc = json.loads(cli_out.read_text(encoding="utf-8"))
         assert dry_doc["action"] == "dry-run"
         assert dry_doc["status"] == "ok"
-        assert dry_doc["source_mode"] == "pinned"
+        assert dry_doc["source_mode"] == "live_external"
+        assert dry_doc["digest_mode"] == "live-external-zero-copy"
         assert dry_doc["mirror_snapshots"] is True
         assert dry_doc["tables"]["comments"]["partitions"] == 2
         assert dry_doc["tables"]["comments"]["rows"] == 3
@@ -734,12 +735,13 @@ def test_snapshot_swap_refuses_pointer_and_state(mirror, monkeypatch: pytest.Mon
         monkeypatch.setattr(handler, "_lookup", stale_public)
     else:
         monkeypatch.setattr(store, "read_object", after_read)
-    with pytest.raises(CatalogError, match="ETag"):
+    # Small objects can fail the whole-file digest check before the final
+    # conditional footer probe runs. Both checks must leave the selection alone.
+    with pytest.raises(CatalogError, match="ETag|SHA-256 mismatch"):
         publish()
     assert store.get_bytes(snapshot) == (first if when in {"public", "public_get"} else second)
     if when == "public_get":
-        expected = f"bytes={len(first) - 8}-{len(first) - 1}"
-        assert conditional_ranges == [(store.head_object(snapshot)["etag"], expected)]
+        assert conditional_ranges == [(store.head_object(snapshot)["etag"], f"bytes=0-{len(first) - 1}")]
     for key, original in before.items():
         assert srv.r2_objects.get((srv.bucket, key)) == original
 
@@ -770,10 +772,18 @@ def test_already_published_repairs_state_once(mirror, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(store, "put_object", track)
     repaired = publish()
-    assert repaired["status"] == "already_published" and repaired["release_id"] == original["release_id"]
-    assert writes == [(_STATE, prior)]
     saved = json.loads(store.get_bytes(_STATE))
-    assert saved["releases"] == state["releases"]
+    if change == "snapshot_tag":
+        # Readers pin the public object's version. Only a new release may
+        # select a different destination ETag, even for the same bytes.
+        assert repaired["status"] == "committed" and repaired["release_id"] != original["release_id"]
+        assert json.loads(store.get_bytes(_POINTER))["release_id"] == repaired["release_id"]
+        assert [w for w in writes if w[0] == _STATE] == [(_STATE, prior)]
+        assert saved["releases"][-1]["release_id"] == repaired["release_id"]
+    else:
+        assert repaired["status"] == "already_published" and repaired["release_id"] == original["release_id"]
+        assert writes == [(_STATE, prior)]
+        assert saved["releases"] == state["releases"]
     current = saved["objects"][_SOURCE]
     assert current["snapshot_etag"] == store.head_object(snapshot)["etag"]
     assert current["etag"] == srv.upstream_files[_SOURCE][1]

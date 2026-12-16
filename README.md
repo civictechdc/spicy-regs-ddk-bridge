@@ -17,6 +17,8 @@ Standalone, zero-impact sidecar repository that bridges public [`civictechdc/spi
 
 ## Local Dry-Run Quickstart (Zero Credentials)
 
+A dry run checks the live files in place, even with `--mirror-snapshots`. Its receipt identifies the source as `live_external`. The bridge can record a verified checksum and build a pinned catalog only after copying the files.
+
 ```bash
 uv venv
 uv pip install -e ".[dev]"
