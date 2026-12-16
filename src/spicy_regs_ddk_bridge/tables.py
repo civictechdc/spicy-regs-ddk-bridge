@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+FEDERAL_REGISTER_KEY = ("document_number", "publication_date")
+
 
 @dataclass(frozen=True)
 class TableSpec:
@@ -124,8 +126,8 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="fr_docket_links",
-        primary_key=("docket_id", "document_number"),
-        row_meaning="One docket identifier listed on one Federal Register document.",
+        primary_key=(*FEDERAL_REGISTER_KEY, "docket_id"),
+        row_meaning="One docket identifier listed on a dated Federal Register document.",
         upstream_key="fr_docket_links.parquet",
         layer="linked",
         role="derived",
@@ -190,8 +192,8 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="federal_register",
-        primary_key=("document_number",),
-        row_meaning="One document published in the Federal Register.",
+        primary_key=FEDERAL_REGISTER_KEY,
+        row_meaning="One Federal Register document identified by its number and publication date.",
         upstream_key="federal_register.parquet",
         layer="source",
         role="source_record",
@@ -199,8 +201,8 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="state_program_approvals",
-        primary_key=("document_number", "jurisdiction"),
-        row_meaning="One state named in a Federal Register action on a state regulatory program.",
+        primary_key=(*FEDERAL_REGISTER_KEY, "jurisdiction"),
+        row_meaning="One state named in a Federal Register rule or proposal affecting a state program.",
         upstream_key="state_program_approvals.parquet",
         layer="extracted",
         role="derived",

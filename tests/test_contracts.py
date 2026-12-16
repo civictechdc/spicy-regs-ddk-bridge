@@ -11,6 +11,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from ddk.catalog_access import match_relationship_rows, row_identity_names
 from ddk.documents import validate_document
 from ddk.publication import verify_parquet_schema_parity
 
@@ -256,6 +257,82 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
     assert batch_res["comments"]["columns"] == [*physical_cols, "agency_code"]
 
 
+@pytest.mark.parametrize(("name", "key"), [
+    ("federal_register", ("document_number", "publication_date")),
+    ("fr_docket_links", ("document_number", "publication_date", "docket_id")),
+    ("state_program_approvals", ("document_number", "publication_date", "jurisdiction")),
+])
+def test_register_keys_require_every_component(name: str, key: tuple[str, ...]) -> None:
+    schema = pa.schema([(col, pa.string()) for col in reversed(key)])
+    contract = build_odcs_contract(TABLES_BY_NAME[name], schema)
+    assert validate_document(contract, "dataset") == []
+    assert row_identity_names(contract["schema"][0]) == list(key)
+    for i in range(len(schema)):
+        partial = build_odcs_contract(TABLES_BY_NAME[name], schema.remove(i))
+        assert row_identity_names(partial["schema"][0]) is None
+
+
+def test_register_relationships_distinguish_dates_and_keep_every_reference() -> None:
+    # SpicyGov holds both January publications. The references below are synthetic.
+    register = [
+        {"document_number": "00-111", "publication_date": "2000-01-14", "document_type": "Rule"},
+        {"document_number": "00-111", "publication_date": "2000-01-18", "document_type": "Notice"},
+        {"document_number": "2026-23235", "publication_date": "2026-11-16", "document_type": "Proposed Rule"},
+        {"document_number": "2026-15984", "publication_date": "2026-08-06", "document_type": "Rule"},
+    ]
+    documents = [
+        {"document_id": "1", "fr_doc_num": "00-111", "posted_date": "2000-01-14"},
+        {"document_id": "2", "fr_doc_num": "00-111", "posted_date": "2000-01-18"},
+    ]
+    links = [
+        {"docket_id": "A", "document_number": "00-111", "publication_date": "2000-01-14"},
+        {"docket_id": "A", "document_number": "00-111", "publication_date": "2000-01-18"},
+        {"docket_id": "B", "document_number": "00-111", "publication_date": "2000-01-14"},
+        {"docket_id": "C", "document_number": "00-111", "publication_date": None},
+    ]
+    actions = [
+        {"jurisdiction": "AK", "document_number": "2026-23235", "publication_date": "2026-11-16"},
+        {"jurisdiction": "AK", "document_number": "2026-15984", "publication_date": "2026-08-06"},
+        # Mismatched number and date must not resolve to either Alaska action.
+        {"jurisdiction": "AK", "document_number": "2026-15984", "publication_date": "2026-11-16"},
+    ]
+    rows = {
+        "federal_register": register, "documents": documents,
+        "fr_docket_links": links, "state_program_approvals": actions,
+    }
+    contracts = {
+        name: build_odcs_contract(TABLES_BY_NAME[name], pa.Table.from_pylist(records).schema)
+        for name, records in rows.items()
+    }
+    rels = {r["source"]["dataset"]: r for r in build_spicyregs_relationships(contracts)}
+    candidates = rels["documents"]
+    assert candidates["cardinality"] == "many_to_many"
+    assert "ambiguous" in candidates["meaning"]
+    matches = match_relationship_rows(candidates, documents, register)
+    assert [(m["sourceIndex"], m["targetIndex"]) for m in matches] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+
+    docket = rels["fr-docket-links"]
+    assert docket["cardinality"] == "many_to_one"
+    matches = match_relationship_rows(docket, [*links, links[0]], register)
+    assert [(m["sourceIndex"], m["targetIndex"]) for m in matches] == [(0, 0), (1, 1), (2, 0), (4, 0)]
+    state = rels["state-program-approvals"]
+    assert state["cardinality"] == "many_to_one"
+    matches = match_relationship_rows(state, actions, register)
+    assert [(m["sourceIndex"], m["targetRow"]["document_type"]) for m in matches] == [
+        (0, "Proposed Rule"), (1, "Rule"),
+    ]
+
+    for name in ("fr_docket_links", "state_program_approvals"):
+        schema = pa.Table.from_pylist(rows[name]).drop(["publication_date"]).schema
+        partial = build_odcs_contract(TABLES_BY_NAME[name], schema)
+        subset = {name: partial, "federal_register": contracts["federal_register"]}
+        assert not build_spicyregs_relationships(subset)
+    contracts["federal_register"] = build_odcs_contract(
+        TABLES_BY_NAME["federal_register"], pa.schema([("document_number", pa.string())])
+    )
+    assert not build_spicyregs_relationships(contracts)
+
+
 def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
     """All verified relationships build for the full corpus and filter cleanly for subsets."""
     schemas_by_table: dict[str, pa.Schema] = {
@@ -313,6 +390,8 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
             ("id_submission", pa.string()), ("proceeding_names_json", pa.string()),
         ]),
     }
+    for table in ("federal_register", "fr_docket_links", "state_program_approvals"):
+        schemas_by_table[table] = schemas_by_table[table].append(pa.field("publication_date", pa.string()))
     contracts = {
         spec.name: build_odcs_contract(spec, schemas_by_table[spec.name])
         for spec in resolve_selected_tables("all")
