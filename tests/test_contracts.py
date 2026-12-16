@@ -259,7 +259,6 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
 
 @pytest.mark.parametrize(("name", "key"), [
     ("federal_register", ("document_number", "publication_date")),
-    ("fr_docket_links", ("document_number", "publication_date", "docket_id")),
     ("state_program_approvals", ("document_number", "publication_date", "jurisdiction")),
 ])
 def test_register_keys_require_every_component(name: str, key: tuple[str, ...]) -> None:
@@ -270,6 +269,22 @@ def test_register_keys_require_every_component(name: str, key: tuple[str, ...]) 
     for i in range(len(schema)):
         partial = build_odcs_contract(TABLES_BY_NAME[name], schema.remove(i))
         assert row_identity_names(partial["schema"][0]) is None
+
+
+def test_repeated_docket_labels_match_without_a_unique_link_key() -> None:
+    link = {"document_number": "00-111", "publication_date": "2000-01-14", "docket_id": "A"}
+    links = [link, link, {**link, "docket_id": "B"}]
+    dockets = [{"docket_id": "A"}, {"docket_id": "B"}]
+    contracts = {
+        name: build_odcs_contract(TABLES_BY_NAME[name], pa.Table.from_pylist(rows).schema)
+        for name, rows in (("fr_docket_links", links), ("dockets", dockets))
+    }
+    assert validate_document(contracts["fr_docket_links"], "dataset") == []
+    assert row_identity_names(contracts["fr_docket_links"]["schema"][0]) is None
+    relationship, = build_spicyregs_relationships(contracts)
+    assert relationship["cardinality"] == "many_to_one"
+    matches = match_relationship_rows(relationship, links, dockets)
+    assert [(m["sourceIndex"], m["targetIndex"]) for m in matches] == [(0, 0), (1, 0), (2, 1)]
 
 
 def test_register_relationships_distinguish_dates_and_keep_every_reference() -> None:

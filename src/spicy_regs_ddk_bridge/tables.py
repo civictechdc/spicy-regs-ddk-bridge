@@ -126,8 +126,8 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="fr_docket_links",
-        primary_key=(*FEDERAL_REGISTER_KEY, "docket_id"),
-        row_meaning="One docket identifier listed on a dated Federal Register document.",
+        # A document can repeat a docket ID. The export omits each occurrence's list position.
+        row_meaning="One occurrence of a docket identifier on a dated Federal Register document.",
         upstream_key="fr_docket_links.parquet",
         layer="linked",
         role="derived",
