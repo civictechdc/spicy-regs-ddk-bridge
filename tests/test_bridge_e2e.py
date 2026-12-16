@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
-from ddk.catalog_access import CatalogError, serve_catalog_read
+from ddk.catalog_access import CatalogError, follow_catalog_relationship, serve_catalog_read
 from ddk.documents import validate_document
 
 from spicy_regs_ddk_bridge import cli
@@ -633,6 +633,59 @@ def test_bridge_e2e_opt_in_mirror_snapshots_pinned(tmp_path: Path) -> None:
         assert live_ver["tables_count"] == 5
         assert live_ver["verified_members_count"] == 6
         assert [p for p in srv.r2_full_gets if p.endswith(".parquet")] == []
+
+
+def test_pinned_register_links_survive_replay(tmp_path: Path) -> None:
+    # 00-111 appeared twice. The references are synthetic, including a repeated docket.
+    rule = {"document_number": "00-111", "publication_date": "2000-01-14"}
+    notice = {**rule, "publication_date": "2000-01-18"}
+    tables = {
+        "federal_register": [
+            dict(rule, document_type="Rule", title="First"),
+            dict(notice, document_type="Notice", title="Second"),
+        ],
+        "fr_docket_links": [dict(row, docket_id="A") for row in (rule, rule, notice)],
+        "state_program_approvals": [dict(row, jurisdiction="MD") for row in (rule, notice)],
+    }
+    descriptions = tmp_path / "descriptions.yaml"
+    descriptions.write_text("tables: {}")
+    with _MockR2AndUpstreamServer() as srv:
+        for table, rows in tables.items():
+            data = _pq_bytes(pa.Table.from_pylist(rows))
+            srv.upstream_files[table + ".parquet"] = (data, f'"{sha256(data).hexdigest()}"')
+        store = srv.make_store()
+        for attempt in ("first", "repeat"):
+            srv.upstream_full_gets.clear()
+            result = run_publish(
+                tables=",".join(tables),
+                descriptions_path=descriptions,
+                upstream_base_url=srv.upstream_base_url,
+                public_base_url=srv.r2_public_url,
+                mirror_snapshots=True,
+                allow_insecure_http=True,
+                store=store,
+            )
+            if attempt == "repeat":
+                assert result["status"] == "already_published"
+                assert srv.upstream_full_gets == []
+            mounted, lock = _mount_published_catalog(srv, tmp_path / attempt)
+            targets = {row["publication_date"]: row for row in tables["federal_register"]}
+            for name in ("fr_docket_links", "state_program_approvals"):
+                alias = name.replace("_", "-")
+                selected = serve_catalog_read(
+                    mounted, expected_lock_sha256=lock, dataset=alias, allow_insecure_http=True,
+                )
+                assert selected["rows"] == tables[name]
+                for row in selected["rows"]:
+                    match = follow_catalog_relationship(
+                        mounted,
+                        expected_lock_sha256=lock,
+                        relationship_id=f"urn:civictechdc:spicy-regs:relationship:{alias}-federal-register",
+                        source_row=row,
+                        allow_insecure_http=True,
+                    )
+                    assert match["status"] == "ok"
+                    assert match["rows"] == [targets[row["publication_date"]]]
 
 
 _PREFIX = "ddk-catalogs/oira-canary"
