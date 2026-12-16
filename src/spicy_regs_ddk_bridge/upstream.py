@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import json
 import re
 import time
 import urllib.error
@@ -22,7 +23,7 @@ from ddk.catalog_access import CatalogError
 from ddk.catalog_query import compute_parquet_footer_sha256
 from ddk.publication import _validate_external_http_url
 
-from .tables import TableSpec
+from .tables import TABLES_BY_NAME, TableSpec
 
 DEFAULT_UPSTREAM_BASE_URL = "https://data.spicy-regs.dev"
 DEFAULT_DESCRIPTIONS_URL = (
@@ -33,6 +34,9 @@ DEFAULT_MAX_FOOTER_BYTES = 16 << 20
 DEFAULT_MAX_RANGE_REQUESTS = 64
 DEFAULT_TAIL_PRELOAD_BYTES = 65536
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+_COMMENTS_ETAGS = b"spicy_regs.comments_etags"
+_COMMENTS_ROWS = b"spicy_regs.comments_agency_rows"
+_DAILY = TABLES_BY_NAME["docket_daily_comment_volume"]
 
 
 class _NoRedirectHttpHandler(urllib.request.HTTPRedirectHandler):
@@ -438,15 +442,81 @@ def _join_url(base_url: str, rel_key: str, *, allow_insecure_http: bool) -> str:
     return urljoin(clean_base + "/", rel_key.lstrip("/"))
 
 
-def read_comments_index_agencies(
+@dataclass(frozen=True)
+class _CommentInventory:
+    agencies: list[str]
+    etags: dict[str, str]
+    rows: dict[str, int]
+
+    def check_member(self, key: str, head: dict[str, Any] | None) -> None:
+        if head is None:
+            raise CatalogError("CATALOG-OBJECT-MISSING", f"Comments index lists a missing file: {key}")
+        require_strong_etag(head["etag"], key, self.etags[key])
+
+
+def _index_map(metadata: dict[bytes, bytes], key: bytes) -> dict[str, Any]:
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    try:
+        value = json.loads(metadata[key], object_pairs_hook=unique_keys)
+        if not isinstance(value, dict) or not value:
+            raise ValueError("expected a nonempty object")
+        return value
+    except (KeyError, ValueError) as exc:
+        raise CatalogError(
+            "CATALOG-REMOTE-INTEGRITY", f"Missing or invalid comments index metadata {key.decode()}: {exc}"
+        ) from exc
+
+
+def _comment_inventory(pf: pq.ParquetFile, *, selected: set[str]) -> _CommentInventory:
+    """Monthly groups omit comments without a usable docket or posting date."""
+    metadata = pf.metadata.metadata or {}
+    tagged = _COMMENTS_ETAGS in metadata or _COMMENTS_ROWS in metadata
+    indexed = set()
+    # A daily-only reader needs just the version list in the footer.
+    if "comments" in selected or (tagged and "comments_index" in selected):
+        if "agency_code" not in pf.schema_arrow.names:
+            raise CatalogError("CATALOG-REMOTE-INTEGRITY", "Comments index lacks agency_code")
+        for batch in pf.iter_batches(columns=["agency_code"]):
+            indexed.update(batch.column("agency_code").unique().to_pylist())
+    if not tagged:
+        legacy = sorted({str(a).strip() for a in indexed if a is not None and str(a).strip()})
+        return _CommentInventory(legacy, {}, {})
+
+    etags = _index_map(metadata, _COMMENTS_ETAGS)
+    agencies = set()
+    for key, tag in etags.items():
+        require_strong_etag(tag, key)
+        if key in {"comments.parquet", _DAILY.upstream_key}:
+            continue
+        match = re.fullmatch(r"comments/agency/agency_code=([A-Za-z0-9._~-]+)/part-0\.parquet", key)
+        if not match:
+            raise CatalogError("CATALOG-REMOTE-INTEGRITY", f"Unexpected comments index member: {key!r}")
+        agencies.add(match[1])
+    if "comments.parquet" not in etags or not agencies or not indexed.issubset(agencies):
+        raise CatalogError("CATALOG-REMOTE-INTEGRITY", "Incomplete comments index ETag inventory")
+
+    # The first tagged releases listed every file, but had no per-agency totals.
+    rows = _index_map(metadata, _COMMENTS_ROWS) if _COMMENTS_ROWS in metadata else {}
+    if rows and (rows.keys() != agencies or any(type(n) is not int or n <= 0 for n in rows.values())):
+        raise CatalogError("CATALOG-REMOTE-INTEGRITY", "Comments agency row counts disagree with inventory")
+    return _CommentInventory(sorted(agencies), etags, rows)
+
+
+def _read_comments_index(
     base_url: str,
     *,
+    selected: set[str],
     head_meta: dict[str, Any] | None = None,
     allow_insecure_http: bool = False,
     user_agent: str = USER_AGENT,
     timeout: float = 30.0,
-) -> tuple[list[str], UpstreamProbe]:
-    """Read distinct active `agency_code` values from `comments_index.parquet` using column pruning."""
+) -> tuple[_CommentInventory, UpstreamProbe]:
+    """Read the inventory and the index probe under the same ETag."""
     idx_key = "comments_index.parquet"
     idx_url = _join_url(base_url, idx_key, allow_insecure_http=allow_insecure_http)
     reader = HttpRangeParquetReader(
@@ -459,12 +529,7 @@ def read_comments_index_agencies(
         timeout=timeout,
     )
     footer_sha, pf = _open_parquet(reader)
-    table = pf.read(columns=["agency_code"])
-    agencies = sorted({
-        str(val).strip()
-        for val in table["agency_code"].to_pylist()
-        if val is not None and str(val).strip()
-    })
+    inventory = _comment_inventory(pf, selected=selected)
     probe = UpstreamProbe(
         table_name="comments_index",
         upstream_key=idx_key,
@@ -477,7 +542,7 @@ def read_comments_index_agencies(
         arrow_schema=pf.schema_arrow,
         partition_values={},
     )
-    return agencies, probe
+    return inventory, probe
 
 
 def discover_upstream_tables(
@@ -529,38 +594,34 @@ def discover_upstream_tables(
                 else:
                     flat_heads[spec.name] = meta
 
-    # 2. Read comments_index.parquet once if comments or comments_index is present
+    # 2. An index can bind the daily file even if the caller only requested daily counts.
+    selected = {spec.name for spec in selected_tables}
     idx_probe: UpstreamProbe | None = None
-    agencies: list[str] = []
-    if comments_spec is not None:
-        idx_head = flat_heads.get("comments_index")
-        if idx_head is None:
-            idx_url = _join_url(base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http)
-            idx_head = head_object(
-                idx_url,
-                user_agent=user_agent,
-                timeout=timeout,
-                allow_insecure_http=allow_insecure_http,
+    inventory = _CommentInventory([], {}, {})
+    idx_head = flat_heads.get("comments_index")
+    if idx_head is None and (comments_spec is not None or _DAILY.name in selected):
+        idx_head = head_object(
+            _join_url(base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http),
+            user_agent=user_agent,
+            timeout=timeout,
+            allow_insecure_http=allow_insecure_http,
+        )
+        if idx_head is None and comments_spec is not None:
+            raise CatalogError(
+                "CATALOG-OBJECT-MISSING",
+                "Required comments_index.parquet returned 404; cannot discover comment partitions",
             )
-            if idx_head is None:
-                raise CatalogError(
-                    "CATALOG-OBJECT-MISSING",
-                    "Required comments_index.parquet returned 404; cannot discover comment partitions",
-                )
-        agencies, idx_probe = read_comments_index_agencies(
+    if idx_head is not None:
+        inventory, idx_probe = _read_comments_index(
             base_url,
+            selected=selected,
             head_meta=idx_head,
             allow_insecure_http=allow_insecure_http,
             user_agent=user_agent,
             timeout=timeout,
         )
-        if not agencies:
-            raise CatalogError(
-                "CATALOG-OBJECT-MISSING",
-                "comments_index.parquet yielded zero agency_code partitions",
-            )
-        if max_comment_agencies is not None:
-            agencies = agencies[:max_comment_agencies]
+        if _DAILY.name in selected and _DAILY.upstream_key in inventory.etags:
+            inventory.check_member(_DAILY.upstream_key, flat_heads.get(_DAILY.name))
 
     # 3. Inspect flat table footers concurrently (reusing idx_probe if already read)
     flat_inspect_specs = [
@@ -568,7 +629,7 @@ def discover_upstream_tables(
         for spec in flat_specs
         if spec.name in flat_heads and not (spec.name == "comments_index" and idx_probe is not None)
     ]
-    if idx_probe is not None and any(s.name == "comments_index" for s in flat_specs):
+    if idx_probe is not None and "comments_index" in selected:
         probes_by_table["comments_index"] = [idx_probe]
 
     if flat_inspect_specs:
@@ -593,6 +654,12 @@ def discover_upstream_tables(
 
     # 4. Concurrent HEAD + footer inspection for comments agency partitions
     if comments_spec is not None:
+        agencies = inventory.agencies[:max_comment_agencies]
+        if not agencies:
+            raise CatalogError(
+                "CATALOG-OBJECT-MISSING",
+                "comments_index.parquet yielded zero agency_code partitions",
+            )
         part_heads: dict[str, tuple[str, dict[str, Any]]] = {}
         workers = max(1, min(max_workers, len(agencies)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -614,6 +681,8 @@ def discover_upstream_tables(
                 agency = futs[fut]
                 part_key = comments_spec.partition_upstream_key({"agency_code": agency})
                 meta = fut.result()
+                if inventory.etags:
+                    inventory.check_member(part_key, meta)
                 if meta is None:
                     warnings.append(
                         f"Comment partition agency_code={agency!r} ({part_key}) returned 404; skipping"
@@ -645,7 +714,13 @@ def discover_upstream_tables(
             }
             for fut in as_completed(futs):
                 agency = futs[fut]
-                comment_probes[agency] = fut.result()
+                probe = fut.result()
+                if inventory.rows and probe.rows != inventory.rows[agency]:
+                    raise CatalogError(
+                        "CATALOG-REMOTE-INTEGRITY",
+                        f"{probe.upstream_key} row count is {probe.rows}, expected {inventory.rows[agency]}",
+                    )
+                comment_probes[agency] = probe
 
         probes_by_table["comments"] = [comment_probes[a] for a in sorted(comment_probes)]
 

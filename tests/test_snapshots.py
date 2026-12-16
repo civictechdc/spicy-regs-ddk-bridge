@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import io
+import json
 import socketserver
 import threading
 from datetime import datetime, timedelta, timezone
@@ -28,7 +29,7 @@ from spicy_regs_ddk_bridge.snapshots import (
     snapshot_key_for_probe,
     sync_snapshots,
 )
-from spicy_regs_ddk_bridge.tables import TableSpec
+from spicy_regs_ddk_bridge.tables import TableSpec, resolve_selected_tables
 from spicy_regs_ddk_bridge.upstream import (
     HttpRangeParquetReader,
     UpstreamProbe,
@@ -705,6 +706,107 @@ def test_reuse_requires_verified_state_and_unchanged_destination() -> None:
             _, repaired = sync_snapshots([probe], store=store, state=damaged, snapshot_prefix="snap")
             assert repaired["objects"] == state["objects"]
         assert not shared["puts"]
+
+
+def test_comment_discovery_uses_the_published_files_even_without_monthly_groups() -> None:
+    part = "comments/agency/agency_code=Z/part-0.parquet"
+    daily = "docket_daily_comment_volume.parquet"
+    tags = {"comments.parquet": '"flat"', part: '"Z-1"'}
+    index = pa.table({"agency_code": pa.array([], type=pa.string())})
+    with _SimpleHttpFixtureServer() as srv:
+        srv.files[part] = (_make_parquet_bytes(pa.table({"comment_id": ["c"]})), tags[part])
+        empty = pa.table({"comment_count": pa.array([], type=pa.int64())})
+        srv.files[daily] = (_make_parquet_bytes(empty), '"daily"')
+        # Earlier indexes list the partitions but leave daily counts to a separate publisher.
+        for metadata in [
+            {"spicy_regs.comments_etags": json.dumps(tags)},
+            {
+                "spicy_regs.comments_etags": json.dumps({**tags, daily: '"daily"'}),
+                "spicy_regs.comments_agency_rows": '{"Z":1}',
+            },
+        ]:
+            body = _make_parquet_bytes(index.replace_schema_metadata(metadata))
+            srv.files["comments_index.parquet"] = (body, f'"{sha256(body).hexdigest()}"')
+            probes, warnings = discover_upstream_tables(
+                resolve_selected_tables("comments,docket_daily_comment_volume"),
+                base_url=srv.base_url, allow_insecure_http=True,
+            )
+            assert not warnings and set(probes) == {"comments", "docket_daily_comment_volume"}
+            assert [p.partition_values for p in probes["comments"]] == [{"agency_code": "Z"}]
+        assert "comments.parquet" not in srv.head_paths and not srv.get_paths
+
+
+def test_daily_only_checks_the_index_when_it_lists_the_daily_file() -> None:
+    daily = "docket_daily_comment_volume"
+    key = daily + ".parquet"
+    part = "comments/agency/agency_code=A/part-0.parquet"
+    tags = {"comments.parquet": '"flat"', part: '"agency"'}
+    index = pa.table({"agency_code": ["A"]})
+    with _SimpleHttpFixtureServer() as srv:
+        def select_daily():
+            probes, warnings = discover_upstream_tables(
+                resolve_selected_tables(daily), base_url=srv.base_url, allow_insecure_http=True,
+            )
+            assert not warnings and list(probes) == [daily]
+
+        def set_index(members):
+            table = index.replace_schema_metadata({"spicy_regs.comments_etags": json.dumps(members)})
+            data = _make_parquet_bytes(table)
+            srv.files["comments_index.parquet"] = (data, f'"{sha256(data).hexdigest()}"')
+
+        data = _make_parquet_bytes(pa.table({"comment_count": [2]}))
+        srv.files[key] = (data, '"daily"')
+        select_daily()  # Standalone feed with no monthly index.
+        srv.files["comments_index.parquet"] = (_make_parquet_bytes(index), '"legacy"')
+        select_daily()
+        set_index(tags)
+        select_daily()  # Separate daily publisher.
+        set_index({**tags, key: '"daily"'})
+        select_daily()
+        srv.files[key] = (_make_parquet_bytes(pa.table({"comment_count": [77]})), '"changed"')
+        with pytest.raises(CatalogError, match="ETag changed"):
+            select_daily()
+        del srv.files[key]
+        with pytest.raises(CatalogError, match="missing file"):
+            select_daily()
+        assert set(srv.head_paths) == {"comments_index.parquet", key} and not srv.get_paths
+
+
+def test_comment_discovery_refuses_incomplete_or_mixed_members_before_publication() -> None:
+    part = "comments/agency/agency_code=A/part-0.parquet"
+    daily = "docket_daily_comment_volume.parquet"
+    tags = {"comments.parquet": '"flat"', part: '"A"', daily: '"daily"'}
+    with _SimpleHttpFixtureServer() as srv:
+        def discover(tables="comments", *, agency="A", rows='{"A":1}', etags=json.dumps(tags)):
+            index = pa.table({"agency_code": [agency]}).replace_schema_metadata({
+                "spicy_regs.comments_etags": etags, "spicy_regs.comments_agency_rows": rows,
+            })
+            body = _make_parquet_bytes(index)
+            srv.files["comments_index.parquet"] = (body, f'"{sha256(body).hexdigest()}"')
+            discover_upstream_tables(
+                resolve_selected_tables(tables), base_url=srv.base_url, allow_insecure_http=True,
+            )
+
+        with pytest.raises(CatalogError, match="missing file"):
+            discover()
+        data = _make_parquet_bytes(pa.table({"comment_id": ["c"]}))
+        srv.files[part] = (data, '"stale"')
+        with pytest.raises(CatalogError, match="ETag changed"):
+            discover()
+        srv.files[part] = (data, tags[part])
+        with pytest.raises(CatalogError, match="expected 2"):
+            discover(rows='{"A":2}')
+        with pytest.raises(CatalogError, match="counts disagree"):
+            discover(rows='{"A":1,"Z":1}')
+        with pytest.raises(CatalogError, match="Incomplete"):
+            discover(agency="Z")
+        with pytest.raises(CatalogError, match="invalid"):
+            discover(etags="broken")
+        with pytest.raises(CatalogError, match="missing file"):
+            discover("comments_index,docket_daily_comment_volume")
+        srv.files[daily] = (data, '"stale"')
+        with pytest.raises(CatalogError, match="ETag changed"):
+            discover("comments_index,docket_daily_comment_volume")
 
 
 def test_discovery_404_skipping_for_optional_tables_and_missing_comment_agencies() -> None:
