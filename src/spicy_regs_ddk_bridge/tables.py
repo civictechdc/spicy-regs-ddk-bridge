@@ -179,7 +179,10 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     TableSpec(
         name="oira_meetings",
         primary_key=("rin", "meeting_date", "requestor_organization", "requestor_name"),
-        row_meaning="One requesting organization/contact at an Office of Information and Regulatory Affairs meeting under Executive Order 12866.",
+        row_meaning=(
+            "One requesting organization/contact at an Office of Information and "
+            "Regulatory Affairs meeting under Executive Order 12866."
+        ),
         upstream_key="oira_meetings.parquet",
         layer="source",
         role="source_record",
