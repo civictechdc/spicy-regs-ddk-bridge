@@ -89,6 +89,11 @@ def _urlopen_with_retry(
                     "CATALOG-REMOTE-REDIRECT",
                     f"HTTP redirect refused for {req.full_url}",
                 ) from exc
+            if exc.code == 412:
+                raise CatalogError(
+                    "CATALOG-UPSTREAM-MUTATED",
+                    f"ETag precondition failed for {req.full_url} (HTTP 412). Reinspect before retrying.",
+                ) from exc
             if exc.code == 404:
                 raise
             if exc.code in _RETRYABLE_STATUSES and attempt + 1 < retries:
@@ -106,6 +111,23 @@ def _urlopen_with_retry(
                 f"Upstream HTTP request failed after {retries} attempt(s): {exc}",
             ) from exc
     raise CatalogError("CATALOG-READ-INTERRUPTED", f"Upstream HTTP request failed: {last_exc}")
+
+
+def require_strong_etag(value: str | None, source: str, expected: str | None = None) -> str:
+    """Treat the quoted tag as opaque, including case and multipart suffixes."""
+    if not isinstance(value, str) or not re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]+"', value):
+        raise CatalogError("CATALOG-REMOTE-INTEGRITY", f"Expected one strong ETag for {source}")
+    if expected is not None and value != expected:
+        raise CatalogError(
+            "CATALOG-UPSTREAM-MUTATED",
+            f"ETag changed for {source}. Reinspect before retrying.",
+        )
+    return value
+
+
+def response_etag(headers: http.client.HTTPMessage, url: str, expected: str | None = None) -> str:
+    tags = headers.get_all("ETag") or []
+    return require_strong_etag(tags[0].strip(" \t") if len(tags) == 1 else None, url, expected)
 
 
 def head_object(
@@ -145,18 +167,11 @@ def head_object(
                     "CATALOG-REMOTE-INTEGRITY",
                     f"Upstream HEAD {clean_url} returned invalid Content-Length: {cl_values!r}",
                 )
-            etag_values = resp.headers.get_all("ETag") or []
-            if len(etag_values) > 1:
-                raise CatalogError(
-                    "CATALOG-REMOTE-INTEGRITY",
-                    f"Upstream HEAD {clean_url} returned duplicate ETag headers: {etag_values!r}",
-                )
-            etag = etag_values[0].strip() if etag_values and etag_values[0].strip() else None
             return {
                 "url": clean_url,
                 "status": int(status),
                 "size": int(cl_values[0].strip()),
-                "etag": etag,
+                "etag": response_etag(resp.headers, clean_url),
                 "last_modified": _parse_http_last_modified(resp.headers.get("Last-Modified")),
                 "content_type": resp.headers.get("Content-Type"),
             }
@@ -221,6 +236,7 @@ class HttpRangeParquetReader(io.RawIOBase):
                 method="GET",
                 headers={
                     "Range": f"bytes={start}-{end_inclusive}",
+                    "If-Match": self.etag,
                     "Accept-Encoding": "identity",
                     "User-Agent": self.user_agent,
                     "Connection": "close",
@@ -230,11 +246,10 @@ class HttpRangeParquetReader(io.RawIOBase):
         try:
             with _urlopen_with_retry(_make_req, timeout=self.timeout, retries=self.retries) as resp:
                 status = getattr(resp, "status", None) or resp.getcode()
-                body = resp.read(self.max_bytes_fetched - self.bytes_fetched + 1)
+                response_etag(resp.headers, self.url, self.etag)
+                body = resp.read(requested_len + 1)
                 cr = resp.headers.get("Content-Range") or ""
                 cl = resp.headers.get("Content-Length")
-                if self.etag is None and resp.headers.get("ETag"):
-                    self.etag = resp.headers.get("ETag").strip()
                 if self.last_modified is None and resp.headers.get("Last-Modified"):
                     self.last_modified = _parse_http_last_modified(resp.headers.get("Last-Modified"))
         except urllib.error.HTTPError as exc:
@@ -252,11 +267,10 @@ class HttpRangeParquetReader(io.RawIOBase):
             total_size = int(m.group(3))
             if len(body) != requested_len:
                 raise CatalogError("CATALOG-READ-INTERRUPTED", "Truncated HTTP Range response")
-        elif status == 200 and start == 0:
+        elif status == 200 and start == 0 and requested_len == self.size:
             total_size = int(cl) if cl and cl.isdigit() else len(body)
-            if len(body) > self.max_bytes_fetched:
-                raise CatalogError("CATALOG-REMOTE-BUDGET", "Remote Parquet response exceeded 16 MiB budget")
-            body = body[: min(end_inclusive, len(body) - 1) + 1]
+            if len(body) != requested_len:
+                raise CatalogError("CATALOG-REMOTE-INCOMPLETE", "Invalid full HTTP Range response length")
         else:
             raise CatalogError(
                 "CATALOG-REMOTE-INCOMPLETE",
@@ -264,10 +278,10 @@ class HttpRangeParquetReader(io.RawIOBase):
             )
 
         self.bytes_fetched += len(body)
-        if self.expected_byte_size is not None and total_size != self.expected_byte_size:
+        if total_size != self.size:
             raise CatalogError(
                 "CATALOG-REMOTE-INTEGRITY",
-                f"Remote Parquet size {total_size} disagrees with expected {self.expected_byte_size}",
+                f"Remote Parquet size {total_size} disagrees with expected {self.size}",
             )
         self._spans.append((start, start + len(body), body))
         return body, total_size
@@ -275,6 +289,7 @@ class HttpRangeParquetReader(io.RawIOBase):
     def _initialize_size_and_tail(self) -> None:
         if self.expected_byte_size is not None:
             total = self.expected_byte_size
+            self.etag = require_strong_etag(self.etag, self.url)
         else:
             head = head_object(
                 self.url,
@@ -286,7 +301,7 @@ class HttpRangeParquetReader(io.RawIOBase):
             if head is None:
                 raise CatalogError("CATALOG-OBJECT-MISSING", f"Remote Parquet object not found: {self.url}")
             total = head["size"]
-            self.etag = head.get("etag")
+            self.etag = require_strong_etag(head.get("etag"), self.url, self.etag)
             self.last_modified = head.get("last_modified")
         if not isinstance(total, int) or isinstance(total, bool) or total < 12:
             raise CatalogError(
@@ -294,7 +309,8 @@ class HttpRangeParquetReader(io.RawIOBase):
                 f"Remote Parquet object {self.url} has invalid byte size {total!r}",
             )
         self.size = total
-        tail_len = min(self.tail_preload_bytes, total)
+        # For a small object, the normal 64 KiB prefetch would include all data pages.
+        tail_len = 8 if total <= self.tail_preload_bytes + 4 else self.tail_preload_bytes
         self._fetch_range(total - tail_len, total - 1)
 
     def readable(self) -> bool:
@@ -365,6 +381,22 @@ class UpstreamProbe:
     partition_values: dict[str, str]
 
 
+def _open_parquet(reader: HttpRangeParquetReader) -> tuple[str, pq.ParquetFile]:
+    """Read the validated footer once, without fetching data pages for small files."""
+    digest = compute_parquet_footer_sha256(reader, reader.size)
+    if reader.size > DEFAULT_TAIL_PRELOAD_BYTES + 4:
+        return digest, pq.ParquetFile(reader)
+
+    # DDK checked both magic strings and the footer length. Reuse its cached ranges
+    # because Arrow's default metadata scan reads up to 64 KiB, even for tiny files.
+    reader.seek(-8, io.SEEK_END)
+    trailer = reader.read(8)
+    footer_size = int.from_bytes(trailer[:4], "little")
+    reader.seek(-8 - footer_size, io.SEEK_END)
+    metadata = pq.read_metadata(io.BytesIO(b"PAR1" + reader.read(footer_size) + trailer))
+    return digest, pq.ParquetFile(reader, metadata=metadata)
+
+
 def inspect_remote_parquet(
     url: str,
     *,
@@ -386,9 +418,7 @@ def inspect_remote_parquet(
         user_agent=user_agent,
         timeout=timeout,
     )
-    footer_sha = compute_parquet_footer_sha256(reader, reader.size)
-    reader.seek(0)
-    pf = pq.ParquetFile(reader)
+    footer_sha, pf = _open_parquet(reader)
     return UpstreamProbe(
         table_name=table_name,
         upstream_key=upstream_key,
@@ -428,9 +458,7 @@ def read_comments_index_agencies(
         user_agent=user_agent,
         timeout=timeout,
     )
-    footer_sha = compute_parquet_footer_sha256(reader, reader.size)
-    reader.seek(0)
-    pf = pq.ParquetFile(reader)
+    footer_sha, pf = _open_parquet(reader)
     table = pf.read(columns=["agency_code"])
     agencies = sorted({
         str(val).strip()

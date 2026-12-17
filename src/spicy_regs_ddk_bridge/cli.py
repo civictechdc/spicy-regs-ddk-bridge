@@ -33,6 +33,7 @@ from ddk.publication import (
 from .contracts import build_odcs_contract, build_spicyregs_relationships
 from .r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from .snapshots import (
+    SnapshotPublicationStore,
     SyncedSnapshot,
     load_snapshot_state,
     prune_expired_snapshots,
@@ -47,6 +48,7 @@ from .upstream import (
     UpstreamProbe,
     discover_upstream_tables,
     load_descriptions,
+    require_strong_etag,
 )
 
 DEFAULT_DATASET_ID = "civictechdc-spicy-regs"
@@ -148,8 +150,8 @@ def _fetch_http_live_pointer(
 def _fetch_store_live_pointer(store: Any, pointer_key: str) -> tuple[bytes | None, str | None]:
     try:
         head = store.head_object(pointer_key)
-        raw = store.get_bytes(pointer_key)
-        return raw, head.get("etag")
+        etag = require_strong_etag(head.get("etag"), pointer_key)
+        return store.get_bytes(pointer_key, if_match=etag), etag
     except CatalogError as exc:
         if exc.code == "CATALOG-OBJECT-MISSING":
             return None, None
@@ -294,7 +296,7 @@ def _build_external_tables(
                 m_blake3: str | None = synced.blake3
                 m_md5: str | None = synced.md5
                 m_footer: str | None = synced.footer_sha256
-                m_etag: str | None = None
+                m_etag: str | None = synced.snapshot_etag
                 m_size: int | None = synced.size
                 m_rows: int | None = synced.rows
             elif mirror_snapshots and provisional_dry_run_digests:
@@ -605,6 +607,9 @@ def run_publish(
         bucket_override=getattr(store, "bucket", None),
     )
     eff_store = store if store is not None else R2ObjectStore(bucket=bucket)
+    if mirror_snapshots:
+        # An older run must not adopt a newer writer's pointer after syncing its own files.
+        live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
 
     probes_by_table, warnings = discover_upstream_tables(
         selected,
@@ -641,7 +646,7 @@ def run_publish(
         synced_by_upstream = {}
         observed_at = _deterministic_observed_at([p.last_modified for p in all_probes])
 
-    contracts_by_table, external_tables, member_urls, _ = _build_external_tables(
+    contracts_by_table, external_tables, member_urls, url_by_key = _build_external_tables(
         selected,
         probes_by_table=probes_by_table,
         descriptions=descriptions,
@@ -651,13 +656,23 @@ def run_publish(
         allow_insecure_http=allow_insecure_http,
     )
 
-    # Re-read live CAS pointer immediately before building/committing release
-    live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
+    if not mirror_snapshots:
+        live_bytes, live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
     exp_prior, exp_pointer = _resolve_cas_prior(
         expect_prior_release_id, live_bytes=live_bytes, live_etag=live_etag
     )
     proxy_blocks = _proxy_blocks_ddk_https_range(member_urls)
     verify_parity_http = mirror_snapshots or not proxy_blocks
+    fetcher = _build_anonymous_http_fetcher(
+        eff_public_base, allow_insecure_http=allow_insecure_http, user_agent=user_agent
+    )
+    publication_store = eff_store
+    if mirror_snapshots:
+        publication_store = SnapshotPublicationStore(
+            eff_store, synced_list,
+            pointer_key=dest.pointer_key, public_urls=url_by_key, max_workers=max_workers,
+            allow_insecure_http=allow_insecure_http, user_agent=user_agent,
+        )
 
     with TemporaryDirectory(prefix="spicy-ddk-pub-") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -677,7 +692,7 @@ def run_publish(
             observed_at=observed_at,
             audience="public",
             verify_schema_parity=verify_parity_http,
-            storage=eff_store,
+            storage=publication_store,
             allow_insecure_http=allow_insecure_http,
             user_agent=user_agent,
             **_filter_supported_kwargs(build_external_generation_bundle, max_workers=max_workers),
@@ -697,9 +712,6 @@ def run_publish(
                 already_live = True
 
         if already_live:
-            fetcher = _build_anonymous_http_fetcher(
-                eff_public_base, allow_insecure_http=allow_insecure_http, user_agent=user_agent
-            )
             readback = verify_http_consumer_readback(
                 fetcher,
                 dest,
@@ -721,7 +733,8 @@ def run_publish(
         else:
             pub_res = publish_and_verify_remote_publication(
                 bundle,
-                storage=eff_store,
+                storage=publication_store,
+                anonymous_fetch=fetcher,
                 expected_prior_release_id=exp_prior,
                 verify_schema_parity=verify_parity_http,
                 verify_member_bytes=False,
@@ -740,16 +753,23 @@ def run_publish(
             reused_catalog_keys = list(pub_res.get("reused_keys") or ())
 
     if mirror_snapshots:
+        publication_store.check_versions()
+        pointer_head = eff_store.head_object(dest.pointer_key)
+        require_strong_etag(pointer_head.get("etag"), dest.pointer_key, committed_etag)
         active_snap_keys = [s.snapshot_key for s in synced_list]
-        if not already_live or state_etag is None:
+        if not already_live or not any(
+            release.get("release_id") == bundle.release_id for release in next_state["releases"]
+        ):
             next_state = record_release_in_state(
                 next_state,
                 release_id=bundle.release_id,
                 snapshot_keys=active_snap_keys,
             )
-            save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
-        else:
-            next_state = state
+        # A legacy or repaired entry may point at the same live release. Persist
+        # that verification once, ignoring the per-run timestamp on unchanged state.
+        if next_state["objects"] != state["objects"] or next_state["releases"] != state["releases"]:
+            saved = save_snapshot_state(eff_store, snapshot_state_key, next_state, prior_etag=state_etag)
+            state_etag = saved.get("etag")
 
         prune_receipt = prune_expired_snapshots(
             eff_store,
@@ -758,11 +778,11 @@ def run_publish(
             retain_releases=retain_releases,
             min_age_hours=min_age_hours,
             extra_protected_keys=active_snap_keys,
+            expected_etags={snapshot_state_key: state_etag, dest.pointer_key: committed_etag},
             dry_run=False,
         )
         reused_count = sum(1 for s in synced_list if s.reused)
         uploaded_count = sum(1 for s in synced_list if s.copy_mode == "stream-upload")
-        copied_count = sum(1 for s in synced_list if s.copy_mode == "same-bucket-copy")
         mirrored_bytes = sum(s.size for s in synced_list if not s.reused)
     else:
         prune_receipt = {
@@ -774,7 +794,6 @@ def run_publish(
         }
         reused_count = 0
         uploaded_count = 0
-        copied_count = 0
         mirrored_bytes = 0
 
     table_summary = _summarize_tables(probes_by_table)
@@ -799,7 +818,7 @@ def run_publish(
         "snapshots_total": len(synced_list),
         "snapshots_reused": reused_count,
         "snapshots_uploaded": uploaded_count,
-        "snapshots_copied": copied_count,
+        "snapshots_copied": 0,
         "parquet_bytes_mirrored": mirrored_bytes,
         "prune": prune_receipt,
         "verified_members_count": len(readback["verified_members"]),
@@ -946,7 +965,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--same-bucket-copy",
         action="store_true",
-        help="Use server-side copy_object when --mirror-snapshots keys share the destination R2 bucket",
+        help="Read same-bucket sources via R2 and upload the verified bytes with a create-only condition",
     )
     parser.add_argument(
         "--max-workers",

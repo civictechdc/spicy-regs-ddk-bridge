@@ -7,6 +7,7 @@ import tempfile
 import urllib.request
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import md5, sha256
@@ -17,9 +18,16 @@ import pyarrow.parquet as pq
 from blake3 import blake3
 from ddk.catalog_access import CatalogError
 from ddk.catalog_query import compute_parquet_footer_sha256
-from ddk.publication import PARQUET_CONTENT_TYPE, _norm_etag
+from ddk.publication import PARQUET_CONTENT_TYPE
 
-from .upstream import USER_AGENT, UpstreamProbe, _urlopen_with_retry
+from .upstream import (
+    USER_AGENT,
+    HttpRangeParquetReader,
+    UpstreamProbe,
+    _urlopen_with_retry,
+    require_strong_etag,
+    response_etag,
+)
 
 SNAPSHOT_STATE_SCHEMA_VERSION = "spicy-regs-ddk-snapshot-state-v1"
 _STREAM_CHUNK_BYTES = 1 << 20  # 1 MiB streaming buffer
@@ -31,6 +39,7 @@ class SyncedSnapshot:
 
     probe: UpstreamProbe
     snapshot_key: str
+    snapshot_etag: str
     sha256: str
     blake3: str
     md5: str
@@ -40,21 +49,69 @@ class SyncedSnapshot:
     etag: str | None
     updated_at: str
     reused: bool
-    copy_mode: str  # "reused", "stream-upload", "same-bucket-copy"
+    copy_mode: str  # "reused" or "stream-upload"
+
+
+class SnapshotPublicationStore:
+    """Bind DDK's storage reads and pointer write to the snapshots verified by this run."""
+
+    def __init__(
+        self, store: Any, snapshots: Sequence[SyncedSnapshot], *,
+        pointer_key: str, public_urls: Mapping[str, str], max_workers: int,
+        allow_insecure_http: bool, user_agent: str,
+    ) -> None:
+        self._store = store
+        self._snapshots = {s.snapshot_key: s for s in snapshots}
+        self._pointer_key = pointer_key
+        self._public_urls = public_urls
+        self._allow_insecure_http = allow_insecure_http
+        self._user_agent = user_agent
+        self.thread_safe = getattr(store, "thread_safe", False)
+        self._workers = max_workers if self.thread_safe else 1
+
+    def _check_head(self, key: str, head: Mapping[str, Any]) -> None:
+        item = self._snapshots[key]
+        require_strong_etag(head.get("etag"), key, item.snapshot_etag)
+        if head.get("size") != item.size:
+            raise CatalogError("CATALOG-REMOTE-INTEGRITY", f"Snapshot size mismatch for {key!r}")
+
+    def head_object(self, key: str) -> Mapping[str, Any]:
+        head = self._store.head_object(key)
+        if key in self._snapshots:
+            self._check_head(key, head)
+        return head
+
+    def get_bytes(self, key: str, *, if_match: str | None = None, **kwargs: Any) -> bytes:
+        if item := self._snapshots.get(key):
+            if_match = require_strong_etag(item.snapshot_etag, key, if_match)
+        return self._store.get_bytes(key, if_match=if_match, **kwargs)
+
+    def check_versions(self) -> None:
+        """Recheck public and origin tags after DDK's public schema reads."""
+        def check(key: str) -> None:
+            # A cached GET can disagree with a fresh HEAD. Check both against
+            # the stored version using just the eight-byte Parquet trailer.
+            with HttpRangeParquetReader(
+                self._public_urls[key], etag=self._snapshots[key].snapshot_etag,
+                tail_preload_bytes=8, max_bytes_fetched=8,
+                allow_insecure_http=self._allow_insecure_http, user_agent=self._user_agent,
+            ) as reader:
+                self._check_head(key, {"size": reader.size, "etag": reader.etag})
+            self.head_object(key)
+
+        with ThreadPoolExecutor(max_workers=self._workers) as pool:
+            list(pool.map(check, self._snapshots))
+
+    def put_bytes(self, key: str, data: bytes, **kwargs: Any) -> dict[str, Any]:
+        if key == self._pointer_key:
+            # DDK writes the pointer after staging. Its CAS applies only to the
+            # pointer, so snapshot keys must stay immutable across writers.
+            self.check_versions()
+        return self._store.put_bytes(key, data, **kwargs)
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _etags_equal(left: str | None, right: str | None) -> bool:
-    if not left or not right:
-        return False
-    norm_l = _norm_etag(left)
-    norm_r = _norm_etag(right)
-    if norm_l is not None and norm_r is not None:
-        return norm_l == norm_r
-    return left.strip() == right.strip()
 
 
 def snapshot_key_for_probe(snapshot_prefix: str, probe: UpstreamProbe, sha256_hex: str) -> str:
@@ -79,7 +136,8 @@ def load_snapshot_state(store: Any, state_key: str) -> tuple[dict[str, Any], str
     """Read `snapshot-state.json` from R2 (returning empty state + None ETag when absent)."""
     try:
         head = store.head_object(state_key)
-        raw = store.get_bytes(state_key)
+        etag = require_strong_etag(head.get("etag"), state_key)
+        raw = store.get_bytes(state_key, if_match=etag)
     except CatalogError as exc:
         if exc.code == "CATALOG-OBJECT-MISSING":
             return empty_snapshot_state(), None
@@ -90,7 +148,7 @@ def load_snapshot_state(store: Any, state_key: str) -> tuple[dict[str, Any], str
     doc.setdefault("schema_version", SNAPSHOT_STATE_SCHEMA_VERSION)
     doc.setdefault("objects", {})
     doc.setdefault("releases", [])
-    return doc, head.get("etag")
+    return doc, etag
 
 
 def save_snapshot_state(
@@ -120,41 +178,33 @@ def save_snapshot_state(
     )
 
 
-def _compute_file_digests_and_parquet_meta(path: Path) -> tuple[str, str, str, str, int, int]:
-    """Compute (sha256, blake3, md5, footer_sha256, rows, size) in O(1) RAM."""
+def _stream_to_tempfile(reader: Any, tmp_path: Path) -> tuple[str, str, str, int]:
+    """Compute the publication digests from the same bytes that may be uploaded."""
     h_sha = sha256()
     h_b3 = blake3()
     h_md5 = md5()
     total = 0
-    with path.open("rb") as fh:
-        while chunk := fh.read(_STREAM_CHUNK_BYTES):
+    with tmp_path.open("wb") as out:
+        while chunk := reader.read(_STREAM_CHUNK_BYTES):
+            out.write(chunk)
             h_sha.update(chunk)
             h_b3.update(chunk)
             h_md5.update(chunk)
             total += len(chunk)
-    footer_sha = compute_parquet_footer_sha256(path, total)
-    rows = int(pq.ParquetFile(path).metadata.num_rows)
-    return h_sha.hexdigest(), h_b3.hexdigest(), h_md5.hexdigest(), footer_sha, rows, total
+    return h_sha.hexdigest(), h_b3.hexdigest(), h_md5.hexdigest(), total
 
 
 def _stream_http_to_tempfile(
-    url: str,
-    tmp_path: Path,
-    *,
-    user_agent: str = USER_AGENT,
-    timeout: float = 120.0,
+    probe: UpstreamProbe, tmp_path: Path, *, user_agent: str, timeout: float
 ) -> tuple[str, str, str, int]:
-    """Stream HTTP GET to `tmp_path`, computing sha256, blake3, md5, and byte length."""
-    h_sha = sha256()
-    h_b3 = blake3()
-    h_md5 = md5()
-    total = 0
+    etag = require_strong_etag(probe.etag, probe.url)
 
     def _make_req() -> urllib.request.Request:
         return urllib.request.Request(
-            url,
+            probe.url,
             method="GET",
             headers={
+                "If-Match": etag,
                 "User-Agent": user_agent,
                 "Accept-Encoding": "identity",
                 "Connection": "close",
@@ -162,54 +212,76 @@ def _stream_http_to_tempfile(
         )
 
     with _urlopen_with_retry(_make_req, timeout=timeout, retries=3) as resp:
-        with tmp_path.open("wb") as out:
-            while chunk := resp.read(_STREAM_CHUNK_BYTES):
-                out.write(chunk)
-                h_sha.update(chunk)
-                h_b3.update(chunk)
-                h_md5.update(chunk)
-                total += len(chunk)
-    return h_sha.hexdigest(), h_b3.hexdigest(), h_md5.hexdigest(), total
+        response_etag(resp.headers, probe.url, etag)
+        if resp.status != 200 or "Content-Range" in resp.headers:
+            raise CatalogError("CATALOG-REMOTE-INCOMPLETE", f"Expected a full file for {probe.url}")
+        return _stream_to_tempfile(resp, tmp_path)
 
 
-def _stream_store_to_tempfile(store: Any, key: str, tmp_path: Path) -> tuple[str, str, str, int]:
-    """Stream an object from `store` to `tmp_path`, computing sha256, blake3, md5, and byte length."""
-    h_sha = sha256()
-    h_b3 = blake3()
-    h_md5 = md5()
-    total = 0
-    reader = store.read_object(key, stream=True) if hasattr(store, "read_object") else None
+def _head_if_present(store: Any, key: str) -> Mapping[str, Any] | None:
     try:
-        with tmp_path.open("wb") as out:
-            if reader is not None and hasattr(reader, "read"):
-                while chunk := reader.read(_STREAM_CHUNK_BYTES):
-                    out.write(chunk)
-                    h_sha.update(chunk)
-                    h_b3.update(chunk)
-                    h_md5.update(chunk)
-                    total += len(chunk)
-            else:
-                raw = store.get_bytes(key)
-                out.write(raw)
-                h_sha.update(raw)
-                h_b3.update(raw)
-                h_md5.update(raw)
-                total = len(raw)
-    finally:
-        close_fn = getattr(reader, "close", None)
-        if callable(close_fn):
-            close_fn()
-    return h_sha.hexdigest(), h_b3.hexdigest(), h_md5.hexdigest(), total
-
-
-def _snapshot_object_exists(store: Any, key: str, expected_size: int) -> bool:
-    try:
-        head = store.head_object(key)
+        return store.head_object(key)
     except CatalogError as exc:
         if exc.code == "CATALOG-OBJECT-MISSING":
-            return False
+            return None
         raise
-    return int(head.get("size", -1)) == expected_size
+
+
+def _verify_snapshot(store: Any, key: str, head: Mapping[str, Any], size: int, digest: str) -> str:
+    """Verify stored bytes under their own ETag. A multipart ETag is not a checksum."""
+    if head.get("size") != size:
+        raise CatalogError("CATALOG-REMOTE-INTEGRITY", f"Snapshot size mismatch for {key!r}")
+    etag = require_strong_etag(head.get("etag"), key)
+    with closing(store.read_object(key, if_match=etag, stream=True)) as body:
+        stored = sha256()
+        while chunk := body.read(_STREAM_CHUNK_BYTES):
+            stored.update(chunk)
+    if stored.hexdigest() != digest:
+        raise CatalogError("CATALOG-REMOTE-INTEGRITY", f"Snapshot SHA-256 mismatch for {key!r}")
+    return etag
+
+
+def _source_identity(probe: UpstreamProbe) -> dict[str, Any]:
+    return {
+        "table_name": probe.table_name,
+        "upstream_key": probe.upstream_key,
+        "upstream_url": probe.url,
+        "partition_values": dict(probe.partition_values),
+        "etag": probe.etag,
+        "size": probe.size,
+        "footer_sha256": probe.footer_sha256,
+        "rows": probe.rows,
+    }
+
+
+def _entry_checksum(entry: Mapping[str, Any]) -> str:
+    # Reject damaged and legacy cache entries, including stale secondary digests.
+    fields = {k: v for k, v in entry.items() if k != "verified_entry_sha256"}
+    return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _store_snapshot(store: Any, key: str, path: Path) -> tuple[str, Mapping[str, Any]]:
+    existing = _head_if_present(store, key)
+    if existing is not None:
+        return "reused", existing
+
+    try:
+        # R2 CopyObject needs a provider-specific destination condition. Upload the
+        # bytes we hashed, even for same-bucket sources, using a create-only PUT.
+        store.put_file(
+            key, path, if_none_match=True,
+            content_type=PARQUET_CONTENT_TYPE,
+            cache_control="public, max-age=31536000, immutable",
+        )
+    except CatalogError as exc:
+        if exc.code != "CATALOG-REMOTE-CONFLICT":
+            raise
+        # Verify the winner using the same digest check as a successful upload.
+        winner = _head_if_present(store, key)
+        if winner is None:
+            raise
+        return "reused", winner
+    return "stream-upload", store.head_object(key)
 
 
 def _sync_one_probe(
@@ -222,106 +294,75 @@ def _sync_one_probe(
     user_agent: str,
     timeout: float,
 ) -> SyncedSnapshot:
-    # 1. Fast zero-copy ETag + size hit against snapshot-state.json & verified destination existence
+    etag = require_strong_etag(probe.etag, probe.url)
     if (
         isinstance(prior_entry, Mapping)
-        and int(prior_entry.get("size", -1)) == probe.size
-        and _etags_equal(prior_entry.get("etag"), probe.etag)
-        and isinstance(prior_entry.get("snapshot_key"), str)
-        and isinstance(prior_entry.get("sha256"), str)
+        and prior_entry.get("verified_entry_sha256") == _entry_checksum(prior_entry)
+        and all(prior_entry.get(k) == v for k, v in _source_identity(probe).items())
+        and prior_entry.get("snapshot_key") == snapshot_key_for_probe(
+            snapshot_prefix, probe, prior_entry["sha256"]
+        )
     ):
-        snap_key = prior_entry["snapshot_key"]
-        if _snapshot_object_exists(store, snap_key, probe.size):
+        key = prior_entry["snapshot_key"]
+        head = _head_if_present(store, key)
+        if head is not None:
+            snapshot_etag = require_strong_etag(head.get("etag"), key)
+            if head.get("size") != probe.size or snapshot_etag != prior_entry.get("snapshot_etag"):
+                _verify_snapshot(store, key, head, probe.size, prior_entry["sha256"])
             return SyncedSnapshot(
                 probe=probe,
-                snapshot_key=snap_key,
-                sha256=str(prior_entry["sha256"]),
-                blake3=str(prior_entry["blake3"]),
-                md5=str(prior_entry["md5"]),
-                footer_sha256=str(prior_entry.get("footer_sha256") or probe.footer_sha256),
-                rows=int(prior_entry.get("rows", probe.rows)),
+                snapshot_key=key,
+                snapshot_etag=snapshot_etag,
+                sha256=prior_entry["sha256"],
+                blake3=prior_entry["blake3"],
+                md5=prior_entry["md5"],
+                footer_sha256=probe.footer_sha256,
+                rows=probe.rows,
                 size=probe.size,
-                etag=probe.etag,
-                updated_at=str(prior_entry.get("updated_at") or probe.last_modified or _utc_now_iso()),
+                etag=etag,
+                updated_at=prior_entry["updated_at"],
                 reused=True,
                 copy_mode="reused",
             )
 
-    # 2. Object changed or missing in R2: hash via O(1)-RAM stream and copy or upload once
     with tempfile.TemporaryDirectory(prefix="spicy-ddk-sync-") as tmp_dir:
         tmp_path = Path(tmp_dir) / "part.parquet"
-        used_same_bucket = False
-        if same_bucket_copy and hasattr(store, "copy_object"):
-            try:
-                src_head = store.head_object(probe.upstream_key)
-                if int(src_head.get("size", -1)) == probe.size and (
-                    probe.etag is None or _etags_equal(src_head.get("etag"), probe.etag)
-                ):
-                    sha_hex, b3_hex, md5_hex, byte_len = _stream_store_to_tempfile(
-                        store, probe.upstream_key, tmp_path
-                    )
-                    used_same_bucket = True
-            except CatalogError as exc:
-                if exc.code != "CATALOG-OBJECT-MISSING":
-                    raise
-
-        if not used_same_bucket:
+        src = _head_if_present(store, probe.upstream_key) if same_bucket_copy else None
+        if src is not None:
+            require_strong_etag(src.get("etag"), probe.upstream_key, etag)
+            with closing(store.read_object(probe.upstream_key, stream=True, if_match=etag)) as body:
+                sha_hex, b3_hex, md5_hex, byte_len = _stream_to_tempfile(body, tmp_path)
+        else:
             sha_hex, b3_hex, md5_hex, byte_len = _stream_http_to_tempfile(
-                probe.url, tmp_path, user_agent=user_agent, timeout=timeout
+                probe, tmp_path, user_agent=user_agent, timeout=timeout
             )
-
         if byte_len != probe.size:
             raise CatalogError(
                 "CATALOG-REMOTE-INTEGRITY",
                 f"Downloaded {probe.upstream_key!r} size {byte_len} disagrees with HEAD {probe.size}",
             )
         footer_sha = compute_parquet_footer_sha256(tmp_path, byte_len)
-        if footer_sha != probe.footer_sha256:
+        rows = int(pq.ParquetFile(tmp_path).metadata.num_rows)
+        if footer_sha != probe.footer_sha256 or rows != probe.rows:
             raise CatalogError(
                 "CATALOG-REMOTE-INTEGRITY",
-                f"Downloaded {probe.upstream_key!r} footer SHA-256 changed concurrently during sync",
+                f"Downloaded {probe.upstream_key!r} metadata changed. Reinspect before retrying.",
             )
-        rows = int(pq.ParquetFile(tmp_path).metadata.num_rows)
         dest_key = snapshot_key_for_probe(snapshot_prefix, probe, sha_hex)
-
-        if _snapshot_object_exists(store, dest_key, byte_len):
-            copy_mode = "reused"
-        elif used_same_bucket:
-            store.copy_object(
-                probe.upstream_key,
-                dest_key,
-                content_type=PARQUET_CONTENT_TYPE,
-                cache_control="public, max-age=31536000, immutable",
-            )
-            copy_mode = "same-bucket-copy"
-        else:
-            try:
-                store.put_file(
-                    dest_key,
-                    tmp_path,
-                    content_type=PARQUET_CONTENT_TYPE,
-                    cache_control="public, max-age=31536000, immutable",
-                    if_none_match=True,
-                )
-            except CatalogError as exc:
-                if exc.code != "CATALOG-REMOTE-CONFLICT":
-                    raise
-                if not _snapshot_object_exists(store, dest_key, byte_len):
-                    raise
-            copy_mode = "stream-upload"
-
-        updated_at = probe.last_modified or _utc_now_iso()
+        copy_mode, head = _store_snapshot(store, dest_key, tmp_path)
+        snapshot_etag = _verify_snapshot(store, dest_key, head, byte_len, sha_hex)
         return SyncedSnapshot(
             probe=probe,
             snapshot_key=dest_key,
+            snapshot_etag=snapshot_etag,
             sha256=sha_hex,
             blake3=b3_hex,
             md5=md5_hex,
             footer_sha256=footer_sha,
             rows=rows,
             size=byte_len,
-            etag=probe.etag,
-            updated_at=updated_at,
+            etag=etag,
+            updated_at=probe.last_modified or _utc_now_iso(),
             reused=False,
             copy_mode=copy_mode,
         )
@@ -366,21 +407,17 @@ def sync_snapshots(
     ordered = [results_by_key[p.upstream_key] for p in probes]
     next_objects = dict(prior_objects)
     for item in ordered:
-        next_objects[item.probe.upstream_key] = {
-            "table_name": item.probe.table_name,
-            "upstream_key": item.probe.upstream_key,
-            "upstream_url": item.probe.url,
-            "partition_values": dict(item.probe.partition_values),
-            "etag": item.etag,
-            "size": item.size,
+        entry = {
+            **_source_identity(item.probe),
             "sha256": item.sha256,
             "blake3": item.blake3,
             "md5": item.md5,
-            "footer_sha256": item.footer_sha256,
-            "rows": item.rows,
             "snapshot_key": item.snapshot_key,
+            "snapshot_etag": item.snapshot_etag,
             "updated_at": item.updated_at,
         }
+        entry["verified_entry_sha256"] = _entry_checksum(entry)
+        next_objects[item.probe.upstream_key] = entry
 
     next_state = {
         "schema_version": SNAPSHOT_STATE_SCHEMA_VERSION,
@@ -438,6 +475,7 @@ def prune_expired_snapshots(
     retain_releases: int = 5,
     min_age_hours: float = 24.0,
     extra_protected_keys: Sequence[str] = (),
+    expected_etags: Mapping[str, str | None] | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -478,6 +516,10 @@ def prune_expired_snapshots(
 
     deleted: list[str] = []
     if not dry_run and candidates:
+        # A concurrent release can start referencing an old object while we list it.
+        for key, expected in (expected_etags or {}).items():
+            if not expected or store.head_object(key).get("etag") != expected:
+                raise CatalogError("CATALOG-REMOTE-CONFLICT", f"Refusing stale cleanup after {key!r} changed")
         deleted = list(store.delete_objects(candidates))
 
     return {
