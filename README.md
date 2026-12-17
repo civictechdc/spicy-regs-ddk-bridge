@@ -53,3 +53,8 @@ Add this entry to your `ddk-viewer` Cloudflare Worker `DDK_CATALOG_REGISTRATIONS
   }
 ]
 ```
+
+## License
+
+The original bridge code uses the [MIT License](LICENSE). Connected
+datasets and dependencies retain their own terms.
