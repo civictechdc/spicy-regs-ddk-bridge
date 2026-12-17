@@ -96,7 +96,9 @@ TABLE_COLUMN_CONCEPTS: dict[tuple[str, str], str] = {
     ("federal_register", "document_number"): "urn:ddk:regulatory:concept:federal-register-document-number",
     ("documents", "fr_doc_num"): "urn:ddk:regulatory:concept:federal-register-document-number",
     ("fr_docket_links", "document_number"): "urn:ddk:regulatory:concept:federal-register-document-number",
-    ("state_program_approvals", "document_number"): "urn:ddk:regulatory:concept:federal-register-document-number",
+    ("state_program_approvals", "document_number"): (
+        "urn:ddk:regulatory:concept:federal-register-document-number"
+    ),
     # RIN
     ("dockets", "rin"): "urn:ddk:regulatory:concept:rin",
     ("unified_agenda", "rin"): "urn:ddk:regulatory:concept:rin",
@@ -260,7 +262,8 @@ SPICYREGS_RELATIONSHIP_SPECS: tuple[_RelSpec, ...] = (
     _RelSpec(
         "state-program-approvals-cfr-part",
         "state_program_approvals", ("cfr_title", "cfr_part"), "cfr_sections", ("title", "part"),
-        "many_to_many", "Sections across all CFR editions in the title and part cited by the state program action.",
+        "many_to_many",
+        "Sections across all CFR editions in the title and part cited by the state program action.",
         match="project_rule", rule_id="urn:civictechdc:spicy-regs:rule:decimal-title-part-match",
     ),
     _RelSpec(

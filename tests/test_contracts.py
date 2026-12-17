@@ -278,7 +278,9 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         "rulemaking_lifecycles": pa.schema([("docket_id", pa.string()), ("agency_code", pa.string())]),
         "fr_docket_links": pa.schema([("docket_id", pa.string()), ("document_number", pa.string())]),
         "discovery_signals": pa.schema([("agency_code", pa.string())]),
-        "cfr_sections": pa.schema([("granule_id", pa.string()), ("part", pa.string()), ("title", pa.string())]),
+        "cfr_sections": pa.schema([
+            ("granule_id", pa.string()), ("part", pa.string()), ("title", pa.string()),
+        ]),
         "congress_bills": pa.schema([("bill_id", pa.string())]),
         "unified_agenda": pa.schema([("rin", pa.string()), ("agency_code", pa.string())]),
         "oira_reviews": pa.schema([("rin", pa.string()), ("agency_code", pa.string())]),
