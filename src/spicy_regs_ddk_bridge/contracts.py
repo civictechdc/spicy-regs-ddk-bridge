@@ -712,4 +712,6 @@ def build_odcs_contract(
     }
     if purpose:
         contract["description"] = {"purpose": purpose}
+    if table_spec.linking:
+        contract["tags"] = ["kind:linking"]
     return contract

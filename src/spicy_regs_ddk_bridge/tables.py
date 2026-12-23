@@ -23,6 +23,9 @@ class TableSpec:
     description: str | None = None
     #: Keys into ``SOURCES``: where the data first came from, also for tables worked out from others.
     sources: tuple[str, ...] = ()
+    #: Each row only says that one thing goes with another, so the viewer shows the table inside the
+    #: connections of the tables it joins, not in the list of datasets.
+    linking: bool = False
 
     def partition_upstream_key(self, partition_values: dict[str, str] | None = None) -> str:
         """Render the upstream object key for either a flat table or a Hive partition."""
@@ -216,6 +219,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         primary_key=("docket_id", "document_number"),
         row_meaning="One docket named on one Federal Register document.",
         upstream_key="fr_docket_links.parquet",
+        linking=True,
         layer="linked",
         role="derived",
         origin="rule",
