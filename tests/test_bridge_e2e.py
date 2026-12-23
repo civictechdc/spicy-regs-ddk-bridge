@@ -447,7 +447,8 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
             table = versions[rep["version"]].replace("-", "_")
             observed = dry_doc["tables"][table]
             assert (rep["rowCount"], rep["byteSize"]) == (observed["rows"], observed["byte_size"])
-        assert ds_by_alias["comments"]["rowMeaning"] == "One public comment submitted to Regulations.gov."
+        assert ds_by_alias["comments"]["rowMeaning"] == "One comment posted on Regulations.gov."
+        assert ds_by_alias["comments"]["title"] == "Public comments on federal rules"
         index_key = next(i for i in catalog_doc["identities"] if i["dataset"] == "comments-index")
         assert [field["path"][0]["field"] for field in index_key["fields"]] == [
             "agency_code", "docket_id", "year", "month",

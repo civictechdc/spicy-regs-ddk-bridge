@@ -19,7 +19,7 @@ from spicy_regs_ddk_bridge.contracts import (
     build_odcs_contract,
     build_spicyregs_relationships,
 )
-from spicy_regs_ddk_bridge.tables import TABLES_BY_NAME, TableSpec, resolve_selected_tables
+from spicy_regs_ddk_bridge.tables import ALL_TABLES, TABLES_BY_NAME, TableSpec, resolve_selected_tables
 
 
 def test_table_registry_covers_all_31_tables() -> None:
@@ -225,8 +225,9 @@ def test_comments_hive_15_physical_columns_and_agency_code_metadata(tmp_path: Pa
         and cp.get("value") == "urn:ddk:regulatory:concept:docket-id"
         for cp in props_by_name["docket_id"].get("customProperties", ())
     )
-    assert "agency_code" in schema_obj["description"]
-    assert schema_obj["customProperties"] == [
+    notes = {p["property"]: p["value"] for p in schema_obj["customProperties"]}
+    assert "agency_code" in notes["technicalNotes"]
+    assert schema_obj["customProperties"][:1] == [
         {
             "property": "hive_partition_keys",
             "value": [
@@ -333,3 +334,8 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         "documents-agency",
     ]
 
+
+def test_every_table_has_plain_wording() -> None:
+    titles = [spec.title for spec in ALL_TABLES]
+    assert all(titles) and len(set(titles)) == len(titles)
+    assert all(spec.description and spec.row_meaning for spec in ALL_TABLES)
