@@ -19,7 +19,13 @@ from spicy_regs_ddk_bridge.contracts import (
     build_odcs_contract,
     build_spicyregs_relationships,
 )
-from spicy_regs_ddk_bridge.tables import ALL_TABLES, TABLES_BY_NAME, TableSpec, resolve_selected_tables
+from spicy_regs_ddk_bridge.tables import (
+    ALL_TABLES,
+    SOURCES,
+    TABLES_BY_NAME,
+    TableSpec,
+    resolve_selected_tables,
+)
 
 
 def test_table_registry_covers_all_31_tables() -> None:
@@ -333,6 +339,14 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         "dockets-agency",
         "documents-agency",
     ]
+
+
+def test_every_table_names_its_original_source() -> None:
+    for spec in ALL_TABLES:
+        assert spec.sources, spec.name
+        assert set(spec.sources) <= set(SOURCES), spec.name
+    assert {key for spec in ALL_TABLES for key in spec.sources} == set(SOURCES)
+    assert all(url.startswith("https://") for _, url in SOURCES.values())
 
 
 def test_every_table_has_plain_wording() -> None:
