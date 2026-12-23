@@ -657,9 +657,13 @@ def build_odcs_contract(
         "properties": properties,
     }
 
-    schema_desc_parts: list[str] = []
-    if summary:
-        schema_desc_parts.append(summary)
+    title = table_spec.title or table_spec.name
+    purpose = table_spec.description or summary
+    schema_obj["businessName"] = title
+    if table_spec.row_meaning:
+        schema_obj["dataGranularityDescription"] = table_spec.row_meaning
+    custom_properties: list[dict[str, Any]] = []
+    technical_notes: list[str] = [summary] if summary else []
     if table_spec.is_partitioned and table_spec.partition_keys:
         part_notes: list[str] = []
         for pk in table_spec.partition_keys:
@@ -668,11 +672,11 @@ def build_odcs_contract(
                 part_notes.append(f"`{pk}`: {pk_desc.strip()}")
             else:
                 part_notes.append(f"`{pk}`")
-        schema_desc_parts.append(
+        technical_notes.append(
             "Hive-partitioned external layout (partition key(s) omitted from physical Parquet files): "
             + "; ".join(part_notes)
         )
-        schema_obj["customProperties"] = [
+        custom_properties.append(
             {
                 "property": "hive_partition_keys",
                 "value": [
@@ -687,10 +691,14 @@ def build_odcs_contract(
                     for pk in table_spec.partition_keys
                 ],
             }
-        ]
+        )
 
-    if schema_desc_parts:
-        schema_obj["description"] = "\n\n".join(schema_desc_parts)
+    if purpose:
+        schema_obj["description"] = purpose
+    if technical_notes:
+        custom_properties.append({"property": "technicalNotes", "value": "\n\n".join(technical_notes)})
+    if custom_properties:
+        schema_obj["customProperties"] = custom_properties
 
     eff_id = contract_id or f"urn:ddk:contract:civictechdc-spicy-regs:{table_spec.name}"
     contract: dict[str, Any] = {
@@ -699,9 +707,9 @@ def build_odcs_contract(
         "id": eff_id,
         "version": version,
         "status": "active",
-        "name": table_spec.name,
+        "name": title,
         "schema": [schema_obj],
     }
-    if summary:
-        contract["description"] = {"purpose": summary}
+    if purpose:
+        contract["description"] = {"purpose": purpose}
     return contract
