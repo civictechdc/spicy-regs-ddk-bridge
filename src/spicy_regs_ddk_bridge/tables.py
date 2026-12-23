@@ -411,7 +411,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="gao_reports",
-        title="Government Accountability Office reports",
+        title="Government Accountability Office reports since July 2026",
         description=(
             "Reports and testimony from the Government Accountability Office, the agency that "
             "audits the government for Congress. Starts on July 13, 2026. Earlier reports aren't "
