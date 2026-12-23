@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from collections import Counter
+from dataclasses import replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -54,6 +55,8 @@ def test_table_registry_covers_all_31_tables() -> None:
         "application",
     )
 
+    assert [s.name for s in all_specs if s.linking] == ["fr_docket_links"]
+
     subset = resolve_selected_tables("dockets, agency_stats, comments")
     assert [s.name for s in subset] == ["dockets", "agency_stats", "comments"]
 
@@ -98,6 +101,11 @@ def test_odcs_contract_scalar_and_nested_parity_v2(tmp_path: Path) -> None:
     assert contract["apiVersion"] == "v3.2.0"
     assert contract["kind"] == "DataContract"
     assert validate_document(contract, "dataset") == []
+
+    assert "tags" not in contract
+    marked = build_odcs_contract(replace(spec, linking=True), pq.read_schema(pq_path))
+    assert marked["tags"] == ["kind:linking"]
+    assert validate_document(marked, "dataset") == []
 
     parity = verify_parquet_schema_parity(pq_path, contract, table_name="rich_v2")
     assert parity["status"] == "passed"
