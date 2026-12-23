@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "data-design-kit",
+    "data-design-kit[rdf]", # rdf writes the DCAT and graph exports
     "pyarrow>=18.0",
     "pyyaml>=6.0",
     "boto3>=1.35",
@@ -33,7 +33,7 @@ dev = [
 spicy-regs-ddk-bridge = "spicy_regs_ddk_bridge.cli:main"
 
 [tool.uv.sources]
-data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "7ac376b7177cf9ea39ba0afbd2c8ba9d3f21e95c" }
+data-design-kit = { git = "https://github.com/mikewolfd/data-design-kit.git", rev = "f5e45c6ed7ba6a6861a9631f6f9fe8c01f3997d3" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spicy_regs_ddk_bridge"]

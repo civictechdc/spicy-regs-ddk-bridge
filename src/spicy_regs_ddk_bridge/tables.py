@@ -21,6 +21,8 @@ class TableSpec:
     row_meaning: str | None = None
     title: str | None = None
     description: str | None = None
+    #: Keys into ``SOURCES``: where the data first came from, also for tables worked out from others.
+    sources: tuple[str, ...] = ()
 
     def partition_upstream_key(self, partition_values: dict[str, str] | None = None) -> str:
         """Render the upstream object key for either a flat table or a Hive partition."""
@@ -34,10 +36,33 @@ class TableSpec:
             raise ValueError(f"Missing partition key {exc} for partitioned table {self.name!r}") from exc
 
 
+#: The original publishers, as (name, link). Names match the ones SpicyGov uses for the same sources.
+SOURCES: dict[str, tuple[str, str]] = {
+    "regulations": ("Regulations.gov", "https://www.regulations.gov/"),
+    "mirrulations": ("Mirrulations", "https://mirrulations.org/"),
+    "register": ("FederalRegister.gov", "https://www.federalregister.gov/"),
+    "cfr": ("GovInfo Code of Federal Regulations", "https://www.govinfo.gov/app/collection/CFR"),
+    "congress": ("Congress.gov", "https://www.congress.gov/"),
+    "agenda": ("RegInfo.gov Unified Agenda", "https://www.reginfo.gov/public/do/eAgendaMain"),
+    "oira": (
+        "RegInfo.gov Executive Order 12866 review and meeting reports",
+        "https://www.reginfo.gov/public/do/XMLReportList",
+    ),
+    "virginia": ("Virginia Regulatory Town Hall", "https://townhall.virginia.gov/"),
+    "sam": ("SAM.gov Entity API", "https://open.gsa.gov/api/entity-api/"),
+    "lobbying": ("Senate Lobbying Disclosure Act filings", "https://lda.gov/"),
+    "fec": ("Federal Election Commission", "https://www.fec.gov/data/"),
+    "gao": ("Government Accountability Office", "https://www.gao.gov/"),
+    "courts": ("CourtListener / Free Law Project", "https://www.courtlistener.com/"),
+    "spending": ("USAspending.gov", "https://www.usaspending.gov/"),
+    "fcc": ("Federal Communications Commission ECFS", "https://www.fcc.gov/ecfs/"),
+}
+
 ALL_TABLES: tuple[TableSpec, ...] = (
     # Required core tables
     TableSpec(
         name="dockets",
+        sources=("regulations", "mirrulations"),
         title="Rulemaking dockets",
         description=(
             "The folders federal agencies open on Regulations.gov for a new rule or other action."
@@ -53,6 +78,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="documents",
+        sources=("regulations", "mirrulations"),
         title="Documents in rulemaking dockets",
         description=(
             "Proposed rules, final rules, notices and supporting papers that agencies posted to "
@@ -68,6 +94,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="comments",
+        sources=("regulations", "mirrulations"),
         title="Public comments on federal rules",
         description=(
             "What people and organizations told federal agencies through Regulations.gov. Covers "
@@ -85,6 +112,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="comments_index",
+        sources=("regulations", "mirrulations"),
         title="Monthly comment counts by docket",
         description=(
             "How many public comments were posted to each docket each month. Agencies often post "
@@ -100,6 +128,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="agency_stats",
+        sources=("regulations", "mirrulations"),
         title="Agency totals for dockets, documents and comments",
         description=(
             "How many dockets, documents and public comments each agency has in this catalog. "
@@ -116,6 +145,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     # Rollup and derived tables (non-required if not yet published upstream)
     TableSpec(
         name="feed_summary",
+        sources=("regulations", "mirrulations"),
         title="Docket summaries with comment totals",
         description=(
             "Each rulemaking docket with its number of comments and the dates its comment period "
@@ -130,6 +160,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="agency_monthly_volume",
+        sources=("regulations", "mirrulations"),
         title="Monthly document counts by agency",
         description=(
             "How many documents of each type each agency posted to Regulations.gov each month. "
@@ -145,6 +176,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="docket_daily_comment_volume",
+        sources=("regulations", "mirrulations"),
         title="Daily comment counts by docket",
         description=(
             "How many public comments Regulations.gov posted to each docket each day. Agencies "
@@ -160,6 +192,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="rulemaking_lifecycles",
+        sources=("regulations", "mirrulations"),
         title="How long rules took from proposal to final",
         description=(
             "The first proposal in each docket since January 1, 2010, matched to the first final "
@@ -174,6 +207,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="fr_docket_links",
+        sources=("register",),
         title="Federal Register documents matched to dockets",
         description=(
             "Which dockets each Federal Register document names. Use it to go from a docket to "
@@ -188,6 +222,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="discovery_signals",
+        sources=("regulations", "mirrulations"),
         title="Agencies posting far more than usual",
         description=(
             "Agencies that posted at least twice their usual number of documents in the last 30 "
@@ -205,6 +240,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     # Regulatory / legislative / state / entity / oversight tables
     TableSpec(
         name="cfr_sections",
+        sources=("cfr",),
         title="Sections of the Code of Federal Regulations",
         description=(
             "Citations and headings for the sections of current federal regulations, from the "
@@ -219,6 +255,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="congress_bills",
+        sources=("congress",),
         title="Bills and resolutions in Congress",
         description=(
             "Bills and resolutions introduced in Congress, with basic details such as title and "
@@ -233,6 +270,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="unified_agenda",
+        sources=("agenda",),
         title="Rules agencies plan to make",
         description=(
             "Rules that federal agencies said they were working on or planning, from the "
@@ -247,6 +285,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="oira_reviews",
+        sources=("oira",),
         title="White House reviews of federal rules",
         description=(
             "Rules sent to the White House regulatory office, OIRA, for review under Executive "
@@ -261,6 +300,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="oira_meetings",
+        sources=("oira",),
         title="White House meetings about rules under review",
         description=(
             "Meetings that the White House regulatory office, OIRA, held with outside groups "
@@ -278,6 +318,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="federal_register",
+        sources=("register",),
         title="Federal Register documents",
         description=(
             "Proposed rules, final rules, notices and other documents published in the Federal "
@@ -292,6 +333,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="state_program_approvals",
+        sources=("register",),
         title="Federal actions on state programs",
         description=(
             "Federal rules and proposals about a state's own program, such as an air quality "
@@ -307,6 +349,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="state_actions",
+        sources=("virginia",),
         title="State rulemakings in Virginia",
         description=(
             "New rules and rule changes that Virginia state agencies worked on, from the Virginia"
@@ -322,6 +365,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="state_stages",
+        sources=("virginia",),
         title="Steps in Virginia rulemakings",
         description=(
             "Each step in a Virginia rulemaking, such as first notice, proposed or final, with "
@@ -337,6 +381,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="state_comments",
+        sources=("virginia",),
         title="Public comments on Virginia rules",
         description=(
             "What people told Virginia state agencies about proposed rules, petitions and other "
@@ -352,6 +397,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="sam_entities",
+        sources=("sam",),
         title="Organizations registered to do business with the government",
         description=(
             "Organizations with an active, public registration in SAM.gov, the federal registry "
@@ -367,6 +413,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="lobbying_filings",
+        sources=("lobbying",),
         title="Lobbying disclosure filings",
         description=(
             "What lobbyists reported to the Senate: their clients, the money involved, the "
@@ -382,6 +429,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="fec_committees",
+        sources=("fec",),
         title="Political committees",
         description=(
             "Campaign committees, party committees and PACs registered with the Federal Election "
@@ -396,6 +444,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="org_committee_links",
+        sources=("regulations", "mirrulations", "fec"),
         title="Commenting organizations matched to political committees",
         description=(
             "Organizations that commented on federal rules, matched to political committees with "
@@ -411,6 +460,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="gao_reports",
+        sources=("gao",),
         title="Government Accountability Office reports since July 2026",
         description=(
             "Reports and testimony from the Government Accountability Office, the agency that "
@@ -426,6 +476,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="crs_reports",
+        sources=("congress",),
         title="Congressional Research Service reports",
         description=(
             "Reports that the Congressional Research Service wrote for Congress, with title and "
@@ -440,6 +491,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="court_dockets",
+        sources=("courts",),
         title="Lawsuits challenging federal agency actions",
         description=(
             "Federal court cases filed under the Administrative Procedure Act, the law used to "
@@ -456,6 +508,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="usaspending_recipients",
+        sources=("spending",),
         title="Organizations receiving the most federal money",
         description=(
             "The largest recipients of federal awards, from USAspending. Smaller recipients "
@@ -470,6 +523,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="fcc_proceedings",
+        sources=("fcc",),
         title="Federal Communications Commission proceedings",
         description=(
             "Dockets opened by the Federal Communications Commission, which runs its own system "
@@ -484,6 +538,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
     ),
     TableSpec(
         name="fcc_filings",
+        sources=("fcc",),
         title="Comments and filings sent to the Federal Communications Commission",
         description=(
             "Comments, replies, letters and other papers sent to the Federal Communications "
@@ -523,6 +578,72 @@ DERIVATIONS = [
         "downstream": "fr_docket_links",
         "label": "docket_references",
         "meaning": "Expands each document's list of docket identifiers into individual links.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "rulemaking_lifecycles",
+        "label": "first_rule_after_proposal",
+        "meaning": "Pairs each docket's first proposed rule with the first matching final rule.",
+    },
+    {
+        "upstream": "dockets",
+        "downstream": "agency_stats",
+        "label": "docket_totals",
+        "meaning": "Counts dockets by agency.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "agency_stats",
+        "label": "document_totals",
+        "meaning": "Counts documents by agency.",
+    },
+    {
+        "upstream": "comments_index",
+        "downstream": "agency_stats",
+        "label": "comment_totals",
+        "meaning": "Adds up the monthly comment counts by agency.",
+    },
+    {
+        "upstream": "dockets",
+        "downstream": "feed_summary",
+        "label": "docket_details",
+        "meaning": "Takes each docket's own details.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "feed_summary",
+        "label": "comment_period_dates",
+        "meaning": "Finds the last comment deadline and the first posting date in each docket.",
+    },
+    {
+        "upstream": "comments_index",
+        "downstream": "feed_summary",
+        "label": "docket_comment_totals",
+        "meaning": "Adds up the monthly comment counts by docket.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "discovery_signals",
+        "label": "unusual_volume",
+        "meaning": "Compares each agency's last 30 days of documents with its usual month.",
+    },
+    {
+        "upstream": "comments",
+        "downstream": "org_committee_links",
+        "label": "comment_organizations",
+        "meaning": "Takes the organization names people gave on their comments.",
+    },
+    {
+        "upstream": "fec_committees",
+        "downstream": "org_committee_links",
+        "label": "similar_names",
+        "meaning": "Matches those names to political committees with similar names.",
+    },
+    {
+        "upstream": "federal_register",
+        "downstream": "state_program_approvals",
+        "label": "state_program_rules",
+        "meaning": "Picks out rules and proposed rules about a state's own program.",
     },
 ]
 

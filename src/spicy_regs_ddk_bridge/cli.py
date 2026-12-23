@@ -8,7 +8,7 @@ import json
 import os
 import sys
 import urllib.error
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +40,7 @@ from .snapshots import (
     save_snapshot_state,
     sync_snapshots,
 )
-from .tables import DERIVATIONS, READ_PRESETS, resolve_selected_tables
+from .tables import DERIVATIONS, READ_PRESETS, SOURCES, TABLES_BY_NAME, resolve_selected_tables
 from .upstream import (
     DEFAULT_UPSTREAM_BASE_URL,
     USER_AGENT,
@@ -340,6 +340,8 @@ def _build_external_tables(
                     allow_insecure_http=allow_insecure_http,
                 )
             )
+        # The newest file's upload time says when the table was published, not when its source last changed.
+        published_at = max((probe.last_modified for probe in plist if probe.last_modified), default=None)
         external_tables.append(
             ExternalTableSpec(
                 table_name=spec.name,
@@ -355,6 +357,7 @@ def _build_external_tables(
                 origin=spec.origin,
                 layer=spec.layer,
                 row_meaning=spec.row_meaning,
+                dates={"publishedAt": published_at} if published_at else None,
             )
         )
 
@@ -368,6 +371,23 @@ def _catalog_read_options(contracts_by_table: Mapping[str, Any]) -> dict[str, An
             if edge["upstream"] in contracts_by_table and edge["downstream"] in contracts_by_table
         ],
         "read_presets": [preset for preset in READ_PRESETS if preset["dataset"] in contracts_by_table],
+        "extensions": {"urn:ddk:publisher:discovery": _publisher_discovery(contracts_by_table)},
+    }
+
+
+def _publisher_discovery(table_names: Iterable[str]) -> dict[str, Any]:
+    """Name each table's original sources. DDK adds the contract that each record belongs to."""
+    return {
+        "schemaVersion": 1,
+        "records": [
+            {
+                "target": {"kind": "dataset", "dataset": name.replace("_", "-")},
+                "publishers": [
+                    {"name": SOURCES[key][0], "url": SOURCES[key][1]} for key in TABLES_BY_NAME[name].sources
+                ],
+            }
+            for name in table_names
+        ],
     }
 
 
@@ -480,8 +500,10 @@ def run_dry_run(
     proxy_blocks = _proxy_blocks_ddk_https_range(all_urls)
     # In cross-origin zero-copy mode, ddk.publication reads external URLs directly via
     # _HttpRangeParquetFile unless storage owns them cleanly via eff_public_base.
-    bundle_verify_parity = mirror_snapshots or not proxy_blocks or (
-        eff_public_base == upstream_base_url.rstrip("/")
+    # A mirrored rehearsal downloads nothing, so its file digests are placeholders, and DDK would refuse
+    # a file it reads whole. The publish itself checks the real digests and schemas.
+    bundle_verify_parity = not mirror_snapshots and (
+        not proxy_blocks or eff_public_base == upstream_base_url.rstrip("/")
     )
 
     with TemporaryDirectory(prefix="spicy-ddk-dryrun-") as tmp_dir:
@@ -533,7 +555,7 @@ def run_dry_run(
             verify_member_bytes=False,
             verify_member_head=not proxy_blocks,
             allow_insecure_http=allow_insecure_http,
-            declared_schemas=None if proxy_blocks else contracts_by_table,
+            declared_schemas=None if proxy_blocks or mirror_snapshots else contracts_by_table,
             schema_readback_mode="range",
             user_agent=user_agent,
             **_filter_supported_kwargs(verify_http_consumer_readback, max_workers=max_workers),

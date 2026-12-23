@@ -455,14 +455,29 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
         ]
         assert ds_by_alias["dockets"]["role"] == "source_record"
         assert ds_by_alias["dockets"]["origin"] == "publisher"
-        assert ds_by_alias["dockets"]["tags"] == ["layer:source"]
-        assert ds_by_alias["comments"]["tags"] == ["layer:source"]
+        assert ds_by_alias["dockets"]["layer"] == "source"
+        assert ds_by_alias["comments"]["layer"] == "source"
         assert ds_by_alias["agency-stats"]["role"] == "application"
         assert ds_by_alias["agency-stats"]["origin"] == "rule"
-        assert ds_by_alias["agency-stats"]["tags"] == ["layer:answers"]
+        assert ds_by_alias["agency-stats"]["layer"] == "answers"
         assert ds_by_alias["comments-index"]["role"] == "application"
         assert ds_by_alias["comments-index"]["origin"] == "rule"
-        assert ds_by_alias["comments-index"]["tags"] == ["layer:answers"]
+        assert ds_by_alias["comments-index"]["layer"] == "answers"
+        # The source records and publish dates that the site reads.
+        published = {version["dates"]["publishedAt"] for version in catalog_doc["versions"]}
+        assert published == {"2026-12-02T12:00:00Z"}
+        assembly = catalog_doc["extensions"]["urn:ddk:catalog:assembly"]
+        discovery = assembly["projectExtensions"][0]["extensions"]["urn:ddk:publisher:discovery"]
+        named = {record["target"]["datasetId"]: record for record in discovery["records"]}
+        assert set(named) == {ds["id"] for ds in catalog_doc["datasets"]}
+        dockets = ds_by_alias["dockets"]
+        record = named[dockets["id"]]
+        # The site refuses a record whose fingerprint isn't the published contract's.
+        assert record["target"]["definition"]["sourceSha256"] == dockets["definition"]["source"]["sha256"]
+        assert record["publishers"] == [
+            {"name": "Regulations.gov", "url": "https://www.regulations.gov/"},
+            {"name": "Mirrulations", "url": "https://mirrulations.org/"},
+        ]
         assert validate_document(catalog_doc, "catalog") == []
         assert len(catalog_doc["relationships"]) == 6
         assert {c["concept"] for c in catalog_doc["concepts"]} == {
