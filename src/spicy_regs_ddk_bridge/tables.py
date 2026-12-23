@@ -579,6 +579,72 @@ DERIVATIONS = [
         "label": "docket_references",
         "meaning": "Expands each document's list of docket identifiers into individual links.",
     },
+    {
+        "upstream": "documents",
+        "downstream": "rulemaking_lifecycles",
+        "label": "first_rule_after_proposal",
+        "meaning": "Pairs each docket's first proposed rule with the first matching final rule.",
+    },
+    {
+        "upstream": "dockets",
+        "downstream": "agency_stats",
+        "label": "docket_totals",
+        "meaning": "Counts dockets by agency.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "agency_stats",
+        "label": "document_totals",
+        "meaning": "Counts documents by agency.",
+    },
+    {
+        "upstream": "comments_index",
+        "downstream": "agency_stats",
+        "label": "comment_totals",
+        "meaning": "Adds up the monthly comment counts by agency.",
+    },
+    {
+        "upstream": "dockets",
+        "downstream": "feed_summary",
+        "label": "docket_details",
+        "meaning": "Takes each docket's own details.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "feed_summary",
+        "label": "comment_period_dates",
+        "meaning": "Finds the last comment deadline and the first posting date in each docket.",
+    },
+    {
+        "upstream": "comments_index",
+        "downstream": "feed_summary",
+        "label": "docket_comment_totals",
+        "meaning": "Adds up the monthly comment counts by docket.",
+    },
+    {
+        "upstream": "documents",
+        "downstream": "discovery_signals",
+        "label": "unusual_volume",
+        "meaning": "Compares each agency's last 30 days of documents with its usual month.",
+    },
+    {
+        "upstream": "comments",
+        "downstream": "org_committee_links",
+        "label": "comment_organizations",
+        "meaning": "Takes the organization names people gave on their comments.",
+    },
+    {
+        "upstream": "fec_committees",
+        "downstream": "org_committee_links",
+        "label": "similar_names",
+        "meaning": "Matches those names to political committees with similar names.",
+    },
+    {
+        "upstream": "federal_register",
+        "downstream": "state_program_approvals",
+        "label": "state_program_rules",
+        "meaning": "Picks out rules and proposed rules about a state's own program.",
+    },
 ]
 
 READ_PRESETS = [
