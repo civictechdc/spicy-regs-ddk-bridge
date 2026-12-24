@@ -372,3 +372,25 @@ def test_every_table_has_plain_wording() -> None:
     titles = [spec.title for spec in ALL_TABLES]
     assert all(titles) and len(set(titles)) == len(titles)
     assert all(spec.description and spec.row_meaning for spec in ALL_TABLES)
+
+
+def test_comment_counts_say_they_are_posted_records():
+    """The upstream notes say "received" or nothing, and a posted record can stand for many submissions."""
+    counts = {
+        "comments_index": "row_count",
+        "agency_stats": "comment_count",
+        "feed_summary": "comment_count",
+        "docket_daily_comment_volume": "comment_count",
+    }
+    for spec in ALL_TABLES:
+        if spec.name not in counts:
+            continue
+        column = counts.pop(spec.name)
+        contract = build_odcs_contract(
+            spec,
+            pa.schema([(column, pa.int64())]),
+            table_doc={"columns": {column: "Total comments received."}},
+        )
+        note = contract["schema"][0]["properties"][0]["description"]
+        assert note.split(". ")[0].endswith("not comments received"), spec.name
+    assert not counts

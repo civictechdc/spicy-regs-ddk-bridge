@@ -23,6 +23,8 @@ class TableSpec:
     description: str | None = None
     #: Keys into ``SOURCES``: where the data first came from, also for tables worked out from others.
     sources: tuple[str, ...] = ()
+    #: Column notes that replace the ones in ``descriptions.yaml``, as (column, note).
+    column_notes: tuple[tuple[str, str], ...] = ()
     #: Each row only says that one thing goes with another, so the viewer shows the table inside the
     #: connections of the tables it joins, not in the list of datasets.
     linking: bool = False
@@ -60,6 +62,12 @@ SOURCES: dict[str, tuple[str, str]] = {
     "spending": ("USAspending.gov", "https://www.usaspending.gov/"),
     "fcc": ("Federal Communications Commission ECFS", "https://www.fcc.gov/ecfs/"),
 }
+
+#: EPA says it posts one copy of a mass mailing with a count: https://www.epa.gov/node/73375.
+_POSTED = (
+    "Agencies differ in how they post mass mailings, and one record can stand for many "
+    "submissions, so an agency's own total can be much higher."
+)
 
 ALL_TABLES: tuple[TableSpec, ...] = (
     # Required core tables
@@ -104,7 +112,7 @@ ALL_TABLES: tuple[TableSpec, ...] = (
             "tens of millions of comments, sorted by agency."
         ),
         primary_key=("comment_id",),
-        row_meaning="One comment posted on Regulations.gov.",
+        row_meaning="One comment posted on Regulations.gov. One posting can stand for many submissions.",
         upstream_key="comments/agency/agency_code={agency_code}/part-0.parquet",
         required=True,
         is_partitioned=True,
@@ -124,6 +132,14 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         primary_key=("agency_code", "docket_id", "year", "month"),
         row_meaning="One agency, docket and month.",
         upstream_key="comments_index.parquet",
+        column_notes=(
+            (
+                "row_count",
+                "Comment records posted on Regulations.gov for that agency, docket and month, not comments "
+                "received. "
+                + _POSTED,
+            ),
+        ),
         required=True,
         layer="answers",
         role="application",
@@ -140,6 +156,13 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         primary_key=("agency_code",),
         row_meaning="One federal agency.",
         upstream_key="agency_stats.parquet",
+        column_notes=(
+            (
+                "comment_count",
+                "Comment records posted on Regulations.gov for the agency, not comments received. "
+                + _POSTED,
+            ),
+        ),
         required=True,
         layer="answers",
         role="application",
@@ -151,12 +174,19 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         sources=("regulations", "mirrulations"),
         title="Docket summaries with comment totals",
         description=(
-            "Each rulemaking docket with its number of comments and the dates its comment period "
-            "opened and closed. Counted from the dockets, documents and comments in this catalog."
+            "Each rulemaking docket with its number of posted comments and the dates its comment "
+            "period opened and closed. Counted from the dockets, documents and comments in this catalog."
         ),
         primary_key=("docket_id",),
         row_meaning="One docket.",
         upstream_key="feed_summary.parquet",
+        column_notes=(
+            (
+                "comment_count",
+                "Comment records posted to the docket on Regulations.gov, not comments received. "
+                + _POSTED,
+            ),
+        ),
         layer="answers",
         role="application",
         origin="rule",
@@ -189,6 +219,13 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         primary_key=("docket_id", "day"),
         row_meaning="One docket on one day when at least one comment was posted.",
         upstream_key="docket_daily_comment_volume.parquet",
+        column_notes=(
+            (
+                "comment_count",
+                "Comment records posted to the docket on that day, not comments received. "
+                + _POSTED,
+            ),
+        ),
         layer="answers",
         role="application",
         origin="rule",
