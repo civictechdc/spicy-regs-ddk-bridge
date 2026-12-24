@@ -334,8 +334,12 @@ def test_spicyregs_relationships_all_31_tables_and_subset_filtering() -> None:
         for spec in resolve_selected_tables("all")
     }
     rels = build_spicyregs_relationships(contracts)
-    assert len(rels) == len(SPICYREGS_RELATIONSHIP_SPECS) == 35
-    assert len({r["id"] for r in rels}) == 35
+    assert len(rels) == len(SPICYREGS_RELATIONSHIP_SPECS) == 32
+    assert len({r["id"] for r in rels}) == 32
+    # White House agency codes are not Regulations.gov codes, so these tables join on RIN only.
+    white_house = {"unified-agenda", "oira-reviews", "oira-meetings"}
+    assert not [r["id"] for r in rels
+                if r["target"]["dataset"] == "agency-stats" and r["source"]["dataset"] in white_house]
     fcc_rel = next(r for r in rels if r["source"]["dataset"] == "fcc-filings")
     assert fcc_rel["match"] == "project_rule"
     assert fcc_rel["rule"]["id"] == "urn:civictechdc:spicy-regs:rule:json-array-contains"
