@@ -188,7 +188,8 @@ SPICYREGS_RELATIONSHIP_SPECS: tuple[_RelSpec, ...] = (
         "state_program_approvals", ("document_number",), "federal_register", ("document_number",),
         "many_to_one", "Extracted state program approvals originate from Federal Register notices.",
     ),
-    # Agency rollups (12)
+    # Agency rollups (9). unified_agenda, oira_reviews and oira_meetings are left out: their agency codes come
+    # from the White House list, where OST or FSA can be another agency than in agency_stats.
     *(
         _RelSpec(
             f"{tname.replace('_', '-')}-agency",
@@ -209,9 +210,6 @@ SPICYREGS_RELATIONSHIP_SPECS: tuple[_RelSpec, ...] = (
             "docket_daily_comment_volume",
             "feed_summary",
             "rulemaking_lifecycles",
-            "unified_agenda",
-            "oira_reviews",
-            "oira_meetings",
         )
     ),
     # Unified Agenda / OIRA RIN joins (4)
