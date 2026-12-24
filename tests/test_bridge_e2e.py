@@ -22,6 +22,7 @@ from ddk.documents import validate_document
 
 from spicy_regs_ddk_bridge.cli import run_dry_run, run_publish, run_verify_live
 from spicy_regs_ddk_bridge.r2_store import R2ObjectStore
+from spicy_regs_ddk_bridge.tables import TABLES_BY_NAME
 
 
 def _pq_bytes(tbl: pa.Table) -> bytes:
@@ -447,7 +448,7 @@ def test_bridge_e2e_zero_copy_live_external_default(tmp_path: Path) -> None:
             table = versions[rep["version"]].replace("-", "_")
             observed = dry_doc["tables"][table]
             assert (rep["rowCount"], rep["byteSize"]) == (observed["rows"], observed["byte_size"])
-        assert ds_by_alias["comments"]["rowMeaning"] == "One comment posted on Regulations.gov."
+        assert ds_by_alias["comments"]["rowMeaning"] == TABLES_BY_NAME["comments"].row_meaning
         assert ds_by_alias["comments"]["title"] == "Public comments on federal rules"
         index_key = next(i for i in catalog_doc["identities"] if i["dataset"] == "comments-index")
         assert [field["path"][0]["field"] for field in index_key["fields"]] == [

@@ -607,6 +607,7 @@ def build_odcs_contract(
     doc = dict(table_doc or {})
     summary = str(doc.get("summary") or "").strip()
     col_docs = doc.get("columns") if isinstance(doc.get("columns"), Mapping) else {}
+    col_docs = {**col_docs, **dict(table_spec.column_notes)}
     use_v3 = _schema_requires_v3_profile(arrow_schema)
 
     properties: list[dict[str, Any]] = []
