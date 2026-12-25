@@ -8,7 +8,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from .tables import TableSpec
+from .tables import COLUMN_LABELS, TableSpec
 
 SPICYREGS_CONCEPTS: dict[str, dict[str, str]] = {
     "urn:ddk:regulatory:concept:docket-id": {
@@ -618,6 +618,8 @@ def build_odcs_contract(
         col_desc = col_docs.get(field.name)
         if isinstance(col_desc, str) and col_desc.strip():
             prop["description"] = col_desc.strip()
+        if label := COLUMN_LABELS.get(field.name):
+            prop["businessName"] = label
         concept_props = _concept_custom_properties(table_spec.name, field.name)
         if concept_props:
             prop["customProperties"] = concept_props

@@ -398,3 +398,12 @@ def test_comment_counts_say_they_are_posted_records():
         note = contract["schema"][0]["properties"][0]["description"]
         assert note.split(". ")[0].endswith("not comments received"), spec.name
     assert not counts
+
+
+def test_unclear_column_names_get_a_plainer_one() -> None:
+    schema = pa.schema([("dt_posted", pa.string()), ("client_name", pa.string())])
+    contract = build_odcs_contract(TABLES_BY_NAME["lobbying_filings"], schema)
+    posted, client = contract["schema"][0]["properties"]
+    assert posted["businessName"] == "Posted"
+    assert "businessName" not in client
+    assert validate_document(contract, "dataset") == []
