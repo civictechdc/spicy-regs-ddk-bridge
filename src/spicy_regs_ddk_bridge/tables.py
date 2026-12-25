@@ -63,6 +63,28 @@ SOURCES: dict[str, tuple[str, str]] = {
     "fcc": ("Federal Communications Commission ECFS", "https://www.fcc.gov/ecfs/"),
 }
 
+#: Plainer names for columns whose stored name doesn't say what they hold, in every table that has them.
+COLUMN_LABELS: dict[str, str] = {
+    "baseline": "Usual documents a month",
+    "cage_code": "CAGE code",
+    "cl_docket_id": "CourtListener docket ID",
+    "dba_name": "Doing business as",
+    "dt_posted": "Posted",
+    "duns": "DUNS number",
+    "entity_structure_desc": "Entity structure",
+    "entity_type_desc": "Entity type",
+    "exparte_or_late_filed": "Ex parte or late filed",
+    "fr_doc_num": "Federal Register document number",
+    "id_proceeding": "Proceeding ID",
+    "id_submission": "Submission ID",
+    "profit_structure_desc": "Profit structure",
+    "purpose_of_registration_desc": "Purpose of registration",
+    "ratio": "Times the usual",
+    "recent_30d": "Documents in the last 30 days",
+    "rin": "Regulation Identifier Number",
+    "uei": "Unique Entity ID",
+}
+
 #: EPA says it posts one copy of a mass mailing with a count: https://www.epa.gov/node/73375.
 _POSTED = (
     "Agencies differ in how they post mass mailings, and one record can stand for many "
