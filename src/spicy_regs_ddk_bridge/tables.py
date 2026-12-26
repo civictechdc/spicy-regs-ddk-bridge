@@ -21,6 +21,9 @@ class TableSpec:
     row_meaning: str | None = None
     title: str | None = None
     description: str | None = None
+    #: How to read the table without miscounting, and what it leaves out.
+    usage: str | None = None
+    limitations: str | None = None
     #: Keys into ``SOURCES``: where the data first came from, also for tables worked out from others.
     sources: tuple[str, ...] = ()
     #: Column notes that replace the ones in ``descriptions.yaml``, as (column, note).
@@ -133,6 +136,15 @@ ALL_TABLES: tuple[TableSpec, ...] = (
             "What people and organizations told federal agencies through Regulations.gov. Covers "
             "tens of millions of comments, sorted by agency."
         ),
+        usage=(
+            "Count rows as comments posted, not comments received. One posted comment can stand for "
+            "thousands of copies of the same letter. No column here gives that number. The comments "
+            "dataset in the SpicyGov catalog has it in duplicate_comments, where the agency states it."
+        ),
+        limitations=(
+            "Covers only comments posted on Regulations.gov. Comments that an agency received another way "
+            "and didn't post there are missing, so an agency's own total can be much higher."
+        ),
         primary_key=("comment_id",),
         row_meaning="One comment posted on Regulations.gov. One posting can stand for many submissions.",
         upstream_key="comments/agency/agency_code={agency_code}/part-0.parquet",
@@ -174,6 +186,15 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         description=(
             "How many dockets, documents and public comments each agency has in this catalog. "
             "Totals cover only what the catalog holds."
+        ),
+        usage=(
+            "Read comment_count as comments posted, not comments received. One posted comment can stand "
+            "for thousands of copies of the same letter."
+        ),
+        limitations=(
+            "Covers only what is posted on Regulations.gov. A zero doesn't mean an agency got no "
+            "comments. The FCC, SEC and FERC, for example, show zero here and take comments on their own "
+            "websites."
         ),
         primary_key=("agency_code",),
         row_meaning="One federal agency.",
@@ -324,6 +345,18 @@ ALL_TABLES: tuple[TableSpec, ...] = (
             "Bills and resolutions introduced in Congress, with basic details such as title and "
             "latest action, from Congress.gov. We don't know whether this list is complete."
         ),
+        usage=(
+            "No column says whether a bill became law. A latest_action_text that starts with 'Became "
+            "Public Law' finds most laws but misses some. To count laws, use stage = 'law' in the "
+            "SpicyGov catalog's bills dataset. Don't go by bill type: joint resolutions (hjres and sjres) "
+            "can become law, just like bills. The congress column is text, so turn it into a number "
+            "before sorting."
+        ),
+        limitations=(
+            "Has only basic details. For stages, sponsors and subjects, use the bills dataset in the "
+            "SpicyGov catalog, which has a slightly different count. The Congressional Tech list is much "
+            "shorter: mostly bills tied to committee work, votes or laws since 2013."
+        ),
         primary_key=("bill_id",),
         row_meaning="One bill or resolution.",
         upstream_key="congress_bills.parquet",
@@ -386,6 +419,16 @@ ALL_TABLES: tuple[TableSpec, ...] = (
         description=(
             "Proposed rules, final rules, notices and other documents published in the Federal "
             "Register, the government's daily journal."
+        ),
+        usage=(
+            "To count new final rules, don't count every document of type Rule. That type also covers "
+            "corrections, delayed effective dates and confirmations of earlier rules. No column here "
+            "tells them apart. The Federal Register dataset in the SpicyGov catalog has an action column "
+            "that does."
+        ),
+        limitations=(
+            "Some titles end in words such as Correction or Delay of Effective Date, but not every title "
+            "says what kind of rule it is, so counts made from titles are rough."
         ),
         primary_key=("document_number",),
         row_meaning="One published document.",

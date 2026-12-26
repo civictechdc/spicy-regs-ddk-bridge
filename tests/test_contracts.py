@@ -378,6 +378,20 @@ def test_every_table_has_plain_wording() -> None:
     assert all(spec.description and spec.row_meaning for spec in ALL_TABLES)
 
 
+def test_tables_that_are_easy_to_miscount_say_how_to_read_them():
+    """Assistants counted every Rule as a new rule, and posted comments as comments received."""
+    guided = {spec.name for spec in ALL_TABLES if spec.usage or spec.limitations}
+    assert guided == {"agency_stats", "comments", "congress_bills", "federal_register"}
+    for spec in ALL_TABLES:
+        description = build_odcs_contract(spec, pa.schema([("id", pa.string())]))["description"]
+        if spec.name in guided:
+            assert description["purpose"]
+            assert description["usage"] == spec.usage
+            assert description["limitations"] == spec.limitations
+        else:
+            assert set(description) == {"purpose"}
+
+
 def test_comment_counts_say_they_are_posted_records():
     """The upstream notes say "received" or nothing, and a posted record can stand for many submissions."""
     counts = {
