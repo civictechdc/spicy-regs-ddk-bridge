@@ -711,8 +711,9 @@ def build_odcs_contract(
         "name": title,
         "schema": [schema_obj],
     }
-    if purpose:
-        contract["description"] = {"purpose": purpose}
+    notes = {"purpose": purpose, "usage": table_spec.usage, "limitations": table_spec.limitations}
+    if any(notes.values()):
+        contract["description"] = {key: text for key, text in notes.items() if text}
     if table_spec.linking:
         contract["tags"] = ["kind:linking"]
     return contract
