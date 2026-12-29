@@ -30,6 +30,7 @@ from ddk.publication import (
     verify_http_consumer_readback,
 )
 
+from . import publisher_terms
 from .contracts import build_odcs_contract, build_spicyregs_relationships
 from .r2_store import R2ObjectStore, UpstreamHttpStorageAdapter
 from .snapshots import (
@@ -371,15 +372,16 @@ def _catalog_read_options(contracts_by_table: Mapping[str, Any]) -> dict[str, An
             if edge["upstream"] in contracts_by_table and edge["downstream"] in contracts_by_table
         ],
         "read_presets": [preset for preset in READ_PRESETS if preset["dataset"] in contracts_by_table],
-        "extensions": {"urn:ddk:publisher:discovery": _publisher_discovery(contracts_by_table)},
+        "extensions": publisher_terms.granted_extensions(
+            _publisher_discovery(contracts_by_table), f"urn:ddk:project:{DEFAULT_DATASET_ID}", "1.0.0"
+        ),
     }
 
 
 def _publisher_discovery(table_names: Iterable[str]) -> dict[str, Any]:
     """Name each table's original sources. DDK adds the contract that each record belongs to."""
-    return {
-        "schemaVersion": 1,
-        "records": [
+    return publisher_terms.apply_terms(
+        [
             {
                 "target": {"kind": "dataset", "dataset": name.replace("_", "-")},
                 "publishers": [
@@ -387,8 +389,8 @@ def _publisher_discovery(table_names: Iterable[str]) -> dict[str, Any]:
                 ],
             }
             for name in table_names
-        ],
-    }
+        ]
+    )
 
 
 def _build_spicyregs_product(
@@ -529,6 +531,7 @@ def run_dry_run(
             user_agent=user_agent,
             **_filter_supported_kwargs(build_external_generation_bundle, max_workers=max_workers),
         )
+        publisher_terms.check_disclosure(bundle.catalog_dir)
         dry_receipt = dry_run_remote_publication(
             bundle,
             destination=dest,
@@ -705,6 +708,7 @@ def run_publish(
             **_filter_supported_kwargs(build_external_generation_bundle, max_workers=max_workers),
         )
 
+        publisher_terms.check_disclosure(bundle.catalog_dir)
         already_live = False
         if live_bytes is not None:
             try:
