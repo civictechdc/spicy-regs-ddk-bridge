@@ -25,9 +25,11 @@ on:
         default: "5"
         type: string
       mirror_snapshots:
-        description: "Opt in to ETag-incremental Parquet snapshot mirroring to R2 (default: false zero-copy live_external)"
+        description: >-
+          Mirror Parquet snapshots to R2 with ETag-incremental reuse (sourceMode='pinned', live: false).
+          Set false only for emergency live_external debugging.
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -61,7 +63,7 @@ jobs:
           MODE: ${{ inputs.mode || 'publish' }}
           TABLES: ${{ inputs.tables || 'all' }}
           RETAIN_RELEASES: ${{ inputs.retain_releases || '5' }}
-          MIRROR_SNAPSHOTS: ${{ inputs.mirror_snapshots == true && 'true' || 'false' }}
+          MIRROR_SNAPSHOTS: ${{ (github.event_name == 'schedule' || format('{0}', inputs.mirror_snapshots) != 'false') && 'true' || 'false' }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -69,7 +71,7 @@ jobs:
           R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL || secrets.R2_PUBLIC_URL }}
         run: |
           mkdir -p output
-          args=(--tables "$TABLES" --retain-releases "$RETAIN_RELEASES" --output output/receipt.json)
+          args=(--tables "$TABLES" --retain-releases "$RETAIN_RELEASES" --expect-prior-release-id auto --output output/receipt.json)
           if [ "$MIRROR_SNAPSHOTS" = "true" ]; then
             args+=(--mirror-snapshots)
           fi

@@ -38,6 +38,7 @@ from .snapshots import (
     load_snapshot_state,
     prune_expired_snapshots,
     record_release_in_state,
+    restore_prior_snapshot_probe,
     save_snapshot_state,
     sync_snapshots,
 )
@@ -184,6 +185,15 @@ def _resolve_cas_prior(
         raise CatalogError(
             "CATALOG-PUBLICATION-PRIOR",
             f"Expected live release {raw_arg!r}, but live pointer is absent",
+        )
+    live_doc = parse_json(live_bytes)
+    live_rel = live_doc.get("release_id") if isinstance(live_doc, Mapping) else None
+    if not isinstance(live_rel, str) or not live_rel:
+        raise CatalogError("CATALOG-PUBLICATION-PRIOR", "Live pointer JSON missing release_id")
+    if live_rel != raw_arg:
+        raise CatalogError(
+            "CATALOG-PUBLICATION-PRIOR",
+            f"Expected live release {raw_arg!r}, but live pointer is at {live_rel!r}",
         )
     if not isinstance(live_etag, str) or not live_etag:
         raise CatalogError("CATALOG-PUBLICATION-PRIOR", "Live pointer missing strong ETag")
@@ -631,14 +641,58 @@ def run_publish(
     )
     eff_store = store if store is not None else R2ObjectStore(bucket=bucket)
 
-    probes_by_table, warnings = discover_upstream_tables(
-        selected,
-        base_url=upstream_base_url,
-        max_comment_agencies=max_comment_agencies,
-        max_workers=max_workers,
-        allow_insecure_http=allow_insecure_http,
-        user_agent=user_agent,
-    )
+    preserved_refusals: list[dict[str, Any]] = []
+    if mirror_snapshots:
+        state, state_etag = load_snapshot_state(eff_store, snapshot_state_key)
+        prior_objects = dict(state.get("objects") or {})
+        prior_comment_agencies = sorted({
+            str(entry["partition_values"]["agency_code"]).strip()
+            for entry in prior_objects.values()
+            if isinstance(entry, Mapping)
+            and entry.get("table_name") == "comments"
+            and isinstance(entry.get("partition_values"), Mapping)
+            and str(entry["partition_values"].get("agency_code") or "").strip()
+        })
+
+        def _refusal_fallback(
+            upstream_key: str,
+            http_status: int,
+            error_message: str,
+            stage: str,
+        ) -> tuple[UpstreamProbe, dict[str, Any], str] | None:
+            return restore_prior_snapshot_probe(
+                upstream_key,
+                prior_objects.get(upstream_key),
+                store=eff_store,
+                http_status=http_status,
+                error_message=error_message,
+                stage=stage,
+            )
+
+        probes_by_table, warnings = discover_upstream_tables(
+            selected,
+            base_url=upstream_base_url,
+            max_comment_agencies=max_comment_agencies,
+            max_workers=max_workers,
+            allow_insecure_http=allow_insecure_http,
+            user_agent=user_agent,
+            refusal_fallback=_refusal_fallback,
+            prior_comment_agencies=prior_comment_agencies,
+            refusals=preserved_refusals,
+        )
+        preserved_upstream_keys = {str(r["upstream_key"]) for r in preserved_refusals}
+    else:
+        state, state_etag, next_state = {}, None, {}
+        preserved_upstream_keys = set()
+        probes_by_table, warnings = discover_upstream_tables(
+            selected,
+            base_url=upstream_base_url,
+            max_comment_agencies=max_comment_agencies,
+            max_workers=max_workers,
+            allow_insecure_http=allow_insecure_http,
+            user_agent=user_agent,
+        )
+
     descriptions = load_descriptions(
         descriptions_path=descriptions_path,
         warnings=warnings,
@@ -648,7 +702,6 @@ def run_publish(
 
     all_probes = [probe for spec in selected for probe in probes_by_table.get(spec.name, ())]
     if mirror_snapshots:
-        state, state_etag = load_snapshot_state(eff_store, snapshot_state_key)
         synced_list, next_state = sync_snapshots(
             all_probes,
             store=eff_store,
@@ -657,11 +710,19 @@ def run_publish(
             same_bucket_copy=same_bucket_copy,
             max_workers=max_workers,
             user_agent=user_agent,
+            preserved_upstream_keys=preserved_upstream_keys,
+            refusals=preserved_refusals,
+            warnings=warnings,
         )
         synced_by_upstream = {s.probe.upstream_key: s for s in synced_list}
+        # Ensure contracts, sizes, rows, and schemas reflect preserved prior snapshots after download 403s.
+        for spec in selected:
+            if spec.name in probes_by_table:
+                probes_by_table[spec.name] = [
+                    synced_by_upstream[p.upstream_key].probe for p in probes_by_table[spec.name]
+                ]
         observed_at = _deterministic_observed_at([s.updated_at for s in synced_list])
     else:
-        state, state_etag, next_state = {}, None, {}
         synced_list = []
         synced_by_upstream = {}
         observed_at = _deterministic_observed_at([p.last_modified for p in all_probes])
@@ -833,6 +894,7 @@ def run_publish(
         "total_bytes": sum(info["byte_size"] for info in table_summary.values()),
         "tables": table_summary,
         "warnings": warnings,
+        "preserved_refusals": preserved_refusals,
     }
 
 

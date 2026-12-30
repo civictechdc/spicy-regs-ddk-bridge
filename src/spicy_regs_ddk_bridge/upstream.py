@@ -8,6 +8,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -33,6 +34,22 @@ DEFAULT_MAX_FOOTER_BYTES = 16 << 20
 DEFAULT_MAX_RANGE_REQUESTS = 64
 DEFAULT_TAIL_PRELOAD_BYTES = 65536
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+
+
+class UpstreamHttpError(CatalogError):
+    """CatalogError carrying the upstream HTTP status code and URL for refusal handling."""
+
+    def __init__(self, code: str, message: str, *, status_code: int, url: str) -> None:
+        super().__init__(code, message)
+        self.status_code = status_code
+        self.url = url
+
+
+def is_http_403(exc: BaseException) -> bool:
+    """Return True when an exception represents an upstream HTTP 403 refusal."""
+    return (isinstance(exc, urllib.error.HTTPError) and exc.code == 403) or (
+        isinstance(exc, UpstreamHttpError) and exc.status_code == 403
+    )
 
 
 class _NoRedirectHttpHandler(urllib.request.HTTPRedirectHandler):
@@ -163,9 +180,11 @@ def head_object(
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
-        raise CatalogError(
+        raise UpstreamHttpError(
             "CATALOG-REMOTE-IO",
             f"Upstream HEAD {clean_url} failed with HTTP {exc.code}",
+            status_code=exc.code,
+            url=clean_url,
         ) from exc
 
 
@@ -238,9 +257,11 @@ class HttpRangeParquetReader(io.RawIOBase):
                 if self.last_modified is None and resp.headers.get("Last-Modified"):
                     self.last_modified = _parse_http_last_modified(resp.headers.get("Last-Modified"))
         except urllib.error.HTTPError as exc:
-            raise CatalogError(
+            raise UpstreamHttpError(
                 "CATALOG-REMOTE-INCOMPLETE",
                 f"Remote Parquet Range request failed for {self.url} with HTTP {exc.code}",
+                status_code=exc.code,
+                url=self.url,
             ) from exc
 
         if status == 206:
@@ -452,6 +473,12 @@ def read_comments_index_agencies(
     return agencies, probe
 
 
+RefusalFallback = Callable[
+    [str, int, str, str],
+    "tuple[UpstreamProbe, dict[str, Any], str] | None",
+]
+
+
 def discover_upstream_tables(
     selected_tables: tuple[TableSpec, ...],
     *,
@@ -461,15 +488,29 @@ def discover_upstream_tables(
     allow_insecure_http: bool = False,
     user_agent: str = USER_AGENT,
     timeout: float = 30.0,
+    refusal_fallback: RefusalFallback | None = None,
+    prior_comment_agencies: tuple[str, ...] | list[str] = (),
+    refusals: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, list[UpstreamProbe]], list[str]]:
-    """Concurrently probe and inspect selected upstream tables, skipping missing optional tables."""
+    """Concurrently probe and inspect selected upstream tables, skipping 404s and preserving 403s."""
     if max_comment_agencies is not None and max_comment_agencies < 1:
         raise ValueError("--max-comment-agencies must be >= 1 when specified")
 
     warnings: list[str] = []
     probes_by_table: dict[str, list[UpstreamProbe]] = {}
+    preserved_flat: dict[str, UpstreamProbe] = {}
+    flat_refusals: dict[str, tuple[dict[str, Any], str]] = {}
     flat_specs = [spec for spec in selected_tables if not spec.is_partitioned]
     comments_spec = next((spec for spec in selected_tables if spec.name == "comments"), None)
+
+    def _try_fallback(
+        upstream_key: str,
+        exc: BaseException,
+        stage: str,
+    ) -> tuple[UpstreamProbe, dict[str, Any], str] | None:
+        if refusal_fallback is None or not is_http_403(exc):
+            return None
+        return refusal_fallback(upstream_key, 403, str(exc), stage)
 
     # 1. Concurrent HEAD probes for flat tables
     flat_heads: dict[str, dict[str, Any]] = {}
@@ -488,7 +529,16 @@ def discover_upstream_tables(
             }
             for fut in as_completed(futs):
                 spec = futs[fut]
-                meta = fut.result()
+                try:
+                    meta = fut.result()
+                except Exception as exc:
+                    restored = _try_fallback(spec.upstream_key, exc, "head")
+                    if restored is None:
+                        raise
+                    probe, refusal, warning = restored
+                    preserved_flat[spec.name] = probe
+                    flat_refusals[spec.name] = (refusal, warning)
+                    continue
                 if meta is None:
                     if spec.required:
                         raise CatalogError(
@@ -502,30 +552,53 @@ def discover_upstream_tables(
                     flat_heads[spec.name] = meta
 
     # 2. Read comments_index.parquet once if comments or comments_index is present
-    idx_probe: UpstreamProbe | None = None
+    idx_probe: UpstreamProbe | None = preserved_flat.get("comments_index")
     agencies: list[str] = []
     if comments_spec is not None:
-        idx_head = flat_heads.get("comments_index")
-        if idx_head is None:
-            idx_url = _join_url(base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http)
-            idx_head = head_object(
-                idx_url,
-                user_agent=user_agent,
-                timeout=timeout,
-                allow_insecure_http=allow_insecure_http,
-            )
-            if idx_head is None:
-                raise CatalogError(
-                    "CATALOG-OBJECT-MISSING",
-                    "Required comments_index.parquet returned 404; cannot discover comment partitions",
+        if "comments_index" in preserved_flat:
+            if not prior_comment_agencies:
+                raise UpstreamHttpError(
+                    "CATALOG-REMOTE-IO",
+                    "comments_index.parquet returned HTTP 403 and no prior comment agencies exist",
+                    status_code=403,
+                    url=_join_url(
+                        base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http
+                    ),
                 )
-        agencies, idx_probe = read_comments_index_agencies(
-            base_url,
-            head_meta=idx_head,
-            allow_insecure_http=allow_insecure_http,
-            user_agent=user_agent,
-            timeout=timeout,
-        )
+            agencies = sorted(set(prior_comment_agencies))
+        else:
+            idx_head = flat_heads.get("comments_index")
+            idx_url = _join_url(base_url, "comments_index.parquet", allow_insecure_http=allow_insecure_http)
+            try:
+                if idx_head is None:
+                    idx_head = head_object(
+                        idx_url,
+                        user_agent=user_agent,
+                        timeout=timeout,
+                        allow_insecure_http=allow_insecure_http,
+                    )
+                    if idx_head is None:
+                        raise CatalogError(
+                            "CATALOG-OBJECT-MISSING",
+                            "Required comments_index.parquet returned 404; "
+                            "cannot discover comment partitions",
+                        )
+                agencies, idx_probe = read_comments_index_agencies(
+                    base_url,
+                    head_meta=idx_head,
+                    allow_insecure_http=allow_insecure_http,
+                    user_agent=user_agent,
+                    timeout=timeout,
+                )
+            except Exception as exc:
+                stage = "head" if idx_head is None else "inspect"
+                restored = _try_fallback("comments_index.parquet", exc, stage)
+                if restored is None or not prior_comment_agencies:
+                    raise
+                idx_probe, refusal, warning = restored
+                preserved_flat["comments_index"] = idx_probe
+                flat_refusals["comments_index"] = (refusal, warning)
+                agencies = sorted(set(prior_comment_agencies))
         if not agencies:
             raise CatalogError(
                 "CATALOG-OBJECT-MISSING",
@@ -534,12 +607,17 @@ def discover_upstream_tables(
         if max_comment_agencies is not None:
             agencies = agencies[:max_comment_agencies]
 
-    # 3. Inspect flat table footers concurrently (reusing idx_probe if already read)
+    # 3. Inspect flat table footers concurrently (reusing idx_probe if already read/preserved)
     flat_inspect_specs = [
         spec
         for spec in flat_specs
-        if spec.name in flat_heads and not (spec.name == "comments_index" and idx_probe is not None)
+        if spec.name in flat_heads
+        and spec.name not in preserved_flat
+        and not (spec.name == "comments_index" and idx_probe is not None)
     ]
+    for name, probe in preserved_flat.items():
+        if any(s.name == name for s in flat_specs):
+            probes_by_table[name] = [probe]
     if idx_probe is not None and any(s.name == "comments_index" for s in flat_specs):
         probes_by_table["comments_index"] = [idx_probe]
 
@@ -561,11 +639,35 @@ def discover_upstream_tables(
             }
             for fut in as_completed(futs):
                 spec = futs[fut]
-                probes_by_table[spec.name] = [fut.result()]
+                try:
+                    probes_by_table[spec.name] = [fut.result()]
+                except Exception as exc:
+                    restored = _try_fallback(spec.upstream_key, exc, "inspect")
+                    if restored is None:
+                        raise
+                    probe, refusal, warning = restored
+                    probes_by_table[spec.name] = [probe]
+                    flat_refusals[spec.name] = (refusal, warning)
+
+    for spec in flat_specs:
+        entry = flat_refusals.get(spec.name)
+        if entry is not None:
+            refusal, warning = entry
+            warnings.append(warning)
+            if refusals is not None:
+                refusals.append(refusal)
+    # Record comments_index refusal even if caller selected only comments
+    if "comments_index" in flat_refusals and not any(s.name == "comments_index" for s in flat_specs):
+        refusal, warning = flat_refusals["comments_index"]
+        warnings.append(warning)
+        if refusals is not None:
+            refusals.append(refusal)
 
     # 4. Concurrent HEAD + footer inspection for comments agency partitions
     if comments_spec is not None:
         part_heads: dict[str, tuple[str, dict[str, Any]]] = {}
+        comment_probes: dict[str, UpstreamProbe] = {}
+        comment_refusals: dict[str, tuple[dict[str, Any], str]] = {}
         workers = max(1, min(max_workers, len(agencies)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
@@ -585,7 +687,16 @@ def discover_upstream_tables(
             for fut in as_completed(futs):
                 agency = futs[fut]
                 part_key = comments_spec.partition_upstream_key({"agency_code": agency})
-                meta = fut.result()
+                try:
+                    meta = fut.result()
+                except Exception as exc:
+                    restored = _try_fallback(part_key, exc, "head")
+                    if restored is None:
+                        raise
+                    probe, refusal, warning = restored
+                    comment_probes[agency] = probe
+                    comment_refusals[agency] = (refusal, warning)
+                    continue
                 if meta is None:
                     warnings.append(
                         f"Comment partition agency_code={agency!r} ({part_key}) returned 404; skipping"
@@ -593,31 +704,46 @@ def discover_upstream_tables(
                 else:
                     part_heads[agency] = (part_key, meta)
 
-        if not part_heads:
+        if part_heads:
+            with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(part_heads)))) as pool:
+                futs = {
+                    pool.submit(
+                        inspect_remote_parquet,
+                        meta["url"],
+                        table_name="comments",
+                        upstream_key=part_key,
+                        partition_values={"agency_code": agency},
+                        head_meta=meta,
+                        allow_insecure_http=allow_insecure_http,
+                        user_agent=user_agent,
+                        timeout=timeout,
+                    ): agency
+                    for agency, (part_key, meta) in part_heads.items()
+                }
+                for fut in as_completed(futs):
+                    agency = futs[fut]
+                    part_key = part_heads[agency][0]
+                    try:
+                        comment_probes[agency] = fut.result()
+                    except Exception as exc:
+                        restored = _try_fallback(part_key, exc, "inspect")
+                        if restored is None:
+                            raise
+                        probe, refusal, warning = restored
+                        comment_probes[agency] = probe
+                        comment_refusals[agency] = (refusal, warning)
+
+        if not comment_probes:
             raise CatalogError(
                 "CATALOG-OBJECT-MISSING",
                 "All probed comments agency partitions returned 404; at least 1 valid partition is required",
             )
 
-        comment_probes: dict[str, UpstreamProbe] = {}
-        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(part_heads)))) as pool:
-            futs = {
-                pool.submit(
-                    inspect_remote_parquet,
-                    meta["url"],
-                    table_name="comments",
-                    upstream_key=part_key,
-                    partition_values={"agency_code": agency},
-                    head_meta=meta,
-                    allow_insecure_http=allow_insecure_http,
-                    user_agent=user_agent,
-                    timeout=timeout,
-                ): agency
-                for agency, (part_key, meta) in part_heads.items()
-            }
-            for fut in as_completed(futs):
-                agency = futs[fut]
-                comment_probes[agency] = fut.result()
+        for agency in sorted(comment_refusals):
+            refusal, warning = comment_refusals[agency]
+            warnings.append(warning)
+            if refusals is not None:
+                refusals.append(refusal)
 
         probes_by_table["comments"] = [comment_probes[a] for a in sorted(comment_probes)]
 
