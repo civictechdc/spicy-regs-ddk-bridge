@@ -6,6 +6,7 @@ import io
 import json
 import re
 import tempfile
+import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,6 +16,7 @@ from hashlib import md5, sha256
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from blake3 import blake3
 from ddk.catalog_access import CatalogError
@@ -25,6 +27,7 @@ from .upstream import (
     DEFAULT_MAX_FOOTER_BYTES,
     DEFAULT_TAIL_PRELOAD_BYTES,
     USER_AGENT,
+    UpstreamHttpError,
     UpstreamProbe,
     _urlopen_with_retry,
     is_http_403,
@@ -171,14 +174,22 @@ def _stream_http_to_tempfile(
             },
         )
 
-    with _urlopen_with_retry(_make_req, timeout=timeout, retries=3) as resp:
-        with tmp_path.open("wb") as out:
-            while chunk := resp.read(_STREAM_CHUNK_BYTES):
-                out.write(chunk)
-                h_sha.update(chunk)
-                h_b3.update(chunk)
-                h_md5.update(chunk)
-                total += len(chunk)
+    try:
+        with _urlopen_with_retry(_make_req, timeout=timeout, retries=3) as resp:
+            with tmp_path.open("wb") as out:
+                while chunk := resp.read(_STREAM_CHUNK_BYTES):
+                    out.write(chunk)
+                    h_sha.update(chunk)
+                    h_b3.update(chunk)
+                    h_md5.update(chunk)
+                    total += len(chunk)
+    except urllib.error.HTTPError as exc:
+        raise UpstreamHttpError(
+            "CATALOG-REMOTE-IO",
+            f"Upstream GET {url} failed with HTTP {exc.code}",
+            status_code=exc.code,
+            url=url,
+        ) from exc
     return h_sha.hexdigest(), h_b3.hexdigest(), h_md5.hexdigest(), total
 
 
@@ -335,10 +346,12 @@ def _validated_prior_entry(prior_entry: Mapping[str, Any] | None) -> dict[str, A
         or not isinstance(rows, int) or isinstance(rows, bool) or rows < 0
     ):
         return None
-    raw_pvals = prior_entry.get("partition_values") or {}
-    if not isinstance(raw_pvals, Mapping) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in raw_pvals.items()
-    ):
+    raw_pvals = prior_entry.get("partition_values")
+    if raw_pvals is None:
+        raw_pvals = {}
+    elif not isinstance(raw_pvals, Mapping):
+        return None
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_pvals.items()):
         return None
     return {
         "snapshot_key": snap_key,
@@ -390,18 +403,60 @@ def restore_prior_snapshot_probe(
         return None
     snap_key = valid["snapshot_key"]
     size = valid["size"]
-    if not _snapshot_object_exists(store, snap_key, size):
-        return None
+    try:
+        head = store.head_object(snap_key)
+    except CatalogError as exc:
+        if exc.code == "CATALOG-OBJECT-MISSING":
+            return None
+        raise
+    observed_size = int(head.get("size", -1))
+    if observed_size != size:
+        raise CatalogError(
+            "CATALOG-REMOTE-INTEGRITY",
+            f"Preserved snapshot {snap_key!r} size {observed_size} disagrees with state {size} "
+            f"during HTTP {http_status} fallback",
+        )
     reader = _StoreRangeReader(store, snap_key, size=size)
-    footer_sha = compute_parquet_footer_sha256(reader, size)
+    try:
+        footer_sha = compute_parquet_footer_sha256(reader, size)
+    except CatalogError as exc:
+        if exc.code == "CATALOG-LOCAL-QUERY":
+            raise CatalogError(
+                "CATALOG-REMOTE-INTEGRITY",
+                f"Preserved snapshot {snap_key!r} is invalid Parquet during HTTP {http_status} fallback: "
+                f"{exc}",
+            ) from exc
+        raise
+    except (pa.ArrowInvalid, OSError) as exc:
+        raise CatalogError(
+            "CATALOG-REMOTE-INTEGRITY",
+            f"Preserved snapshot {snap_key!r} failed Parquet footer read during HTTP {http_status} "
+            f"fallback: {exc}",
+        ) from exc
     if footer_sha != valid["footer_sha256"]:
         raise CatalogError(
             "CATALOG-REMOTE-INTEGRITY",
             f"Preserved snapshot {snap_key!r} footer SHA-256 mismatch during HTTP {http_status} fallback",
         )
     reader.seek(0)
-    pf = pq.ParquetFile(reader)
-    observed_rows = int(pf.metadata.num_rows)
+    try:
+        pf = pq.ParquetFile(reader)
+        observed_rows = int(pf.metadata.num_rows)
+        arrow_schema = pf.schema_arrow
+    except CatalogError as exc:
+        if exc.code == "CATALOG-LOCAL-QUERY":
+            raise CatalogError(
+                "CATALOG-REMOTE-INTEGRITY",
+                f"Preserved snapshot {snap_key!r} is invalid Parquet during HTTP {http_status} fallback: "
+                f"{exc}",
+            ) from exc
+        raise
+    except (pa.ArrowInvalid, OSError) as exc:
+        raise CatalogError(
+            "CATALOG-REMOTE-INTEGRITY",
+            f"Preserved snapshot {snap_key!r} failed Parquet metadata read during HTTP {http_status} "
+            f"fallback: {exc}",
+        ) from exc
     if observed_rows != valid["rows"]:
         raise CatalogError(
             "CATALOG-REMOTE-INTEGRITY",
@@ -416,7 +471,7 @@ def restore_prior_snapshot_probe(
         last_modified=valid["updated_at"],
         rows=observed_rows,
         footer_sha256=footer_sha,
-        arrow_schema=pf.schema_arrow,
+        arrow_schema=arrow_schema,
         partition_values=valid["partition_values"],
     )
     refusal = {

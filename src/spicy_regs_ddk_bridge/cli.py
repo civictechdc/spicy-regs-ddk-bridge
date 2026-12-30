@@ -167,6 +167,11 @@ def _resolve_cas_prior(
     raw_arg = (expect_prior_arg or "auto").strip()
     low = raw_arg.lower()
     if low == "none":
+        if live_bytes is not None:
+            raise CatalogError(
+                "CATALOG-PUBLICATION-PRIOR",
+                "Expected absent live pointer ('none'), but live pointer already exists",
+            )
         return None, ExpectedPointer.absent()
     if low == "auto":
         if live_bytes is None:
@@ -250,6 +255,49 @@ def _build_composite_bundle_fetcher(
     setattr(_fetch, "user_agent", user_agent)
     setattr(_fetch, "thread_safe", True)
     return _fetch
+
+
+def _active_prior_comment_agencies(
+    state: Mapping[str, Any],
+    *,
+    live_release_id: str | None,
+) -> list[str]:
+    """Return active comment agencies strictly from the live/latest recorded release when present."""
+    prior_objects = dict(state.get("objects") or {})
+    agency_by_snap: dict[str, str] = {}
+    for entry in prior_objects.values():
+        if not isinstance(entry, Mapping) or entry.get("table_name") != "comments":
+            continue
+        pvals = entry.get("partition_values")
+        snap_key = entry.get("snapshot_key")
+        if not isinstance(pvals, Mapping) or not isinstance(snap_key, str) or not snap_key.strip():
+            continue
+        agency = str(pvals.get("agency_code") or "").strip()
+        if agency:
+            agency_by_snap[snap_key.lstrip("/")] = agency
+
+    releases = [r for r in (state.get("releases") or ()) if isinstance(r, Mapping)]
+    if not releases:
+        return sorted(set(agency_by_snap.values()))
+
+    chosen: Mapping[str, Any] | None = None
+    if isinstance(live_release_id, str) and live_release_id:
+        for entry in reversed(releases):
+            if entry.get("release_id") == live_release_id:
+                chosen = entry
+                break
+    if chosen is None:
+        for entry in reversed(releases):
+            snap_keys = {
+                k.lstrip("/") for k in (entry.get("snapshot_keys") or ()) if isinstance(k, str)
+            }
+            if snap_keys & set(agency_by_snap):
+                chosen = entry
+                break
+    if chosen is None:
+        return []
+    active_keys = {k.lstrip("/") for k in (chosen.get("snapshot_keys") or ()) if isinstance(k, str)}
+    return sorted({agency_by_snap[k] for k in active_keys if k in agency_by_snap})
 
 
 def _summarize_tables(probes_by_table: Mapping[str, list[UpstreamProbe]]) -> dict[str, dict[str, Any]]:
@@ -645,14 +693,17 @@ def run_publish(
     if mirror_snapshots:
         state, state_etag = load_snapshot_state(eff_store, snapshot_state_key)
         prior_objects = dict(state.get("objects") or {})
-        prior_comment_agencies = sorted({
-            str(entry["partition_values"]["agency_code"]).strip()
-            for entry in prior_objects.values()
-            if isinstance(entry, Mapping)
-            and entry.get("table_name") == "comments"
-            and isinstance(entry.get("partition_values"), Mapping)
-            and str(entry["partition_values"].get("agency_code") or "").strip()
-        })
+        initial_live_bytes, _initial_live_etag = _fetch_store_live_pointer(eff_store, dest.pointer_key)
+        initial_live_rel: str | None = None
+        if initial_live_bytes is not None:
+            initial_live_doc = parse_json(initial_live_bytes)
+            if isinstance(initial_live_doc, Mapping) and isinstance(
+                initial_live_doc.get("release_id"), str
+            ):
+                initial_live_rel = initial_live_doc["release_id"]
+        prior_comment_agencies = _active_prior_comment_agencies(
+            state, live_release_id=initial_live_rel
+        )
 
         def _refusal_fallback(
             upstream_key: str,

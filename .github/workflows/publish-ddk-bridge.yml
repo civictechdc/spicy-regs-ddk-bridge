@@ -39,6 +39,7 @@ concurrency:
 jobs:
   bridge:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
